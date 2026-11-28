@@ -1,7 +1,7 @@
 # Core ML Frameworks
 torch>=2.15.0
-transformers>=5.23.0,<5.24
-peft>=0.21.3
+transformers>=5.24.1,<5.25
+peft>=0.22.0
 accelerate>=1.16.0
 datasets>=5.2.0
 onnx>=1.23.2
@@ -16,7 +16,7 @@ mlflow>=3.18.0
 
 # Messaging & Serving Utilities
 pika>=1.5.0
-pydantic>=2.14.3
+pydantic>=2.14.4
 fastapi>=0.165.0
 uvicorn>=0.54.0
 
