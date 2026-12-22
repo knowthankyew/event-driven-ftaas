@@ -204,6 +204,9 @@ public class InferenceProvenanceTests
         Assert.Equal(0.85f, okResult.Value.SurprisalProvenance.MeasuredSurprisalNats);
         Assert.Equal("MSA-SEC8-NONREF", okResult.Value.SurprisalProvenance.PredictedTag);
         Assert.Single(okResult.Value.SurprisalProvenance.InfluentialCases);
+        Assert.True(okResult.Value.HowsoProvenance.IsConforming);
+        Assert.Equal(0.85f, okResult.Value.HowsoProvenance.MeasuredSurprisalNats);
+        Assert.Equal("MSA-SEC8-NONREF", okResult.Value.HowsoProvenance.PredictedTag);
     }
 
     [Fact]
@@ -239,6 +242,11 @@ public class InferenceProvenanceTests
         Assert.NotNull(okResult.Value.SurprisalProvenance);
         Assert.NotNull(okResult.Value.HowsoProvenance);
         Assert.True(okResult.Value.SurprisalProvenance.IsConforming);
+        Assert.Equal(1.10f, okResult.Value.SurprisalProvenance.MeasuredSurprisalNats);
+        Assert.Equal("ACH-HELD-VERIFY", okResult.Value.SurprisalProvenance.PredictedTag);
+        Assert.Equal("Conforming studio preview", okResult.Value.SurprisalProvenance.Explanation);
+        Assert.Equal(1.10f, okResult.Value.HowsoProvenance.MeasuredSurprisalNats);
+        Assert.Equal("ACH-HELD-VERIFY", okResult.Value.HowsoProvenance.PredictedTag);
     }
 
     [Fact]

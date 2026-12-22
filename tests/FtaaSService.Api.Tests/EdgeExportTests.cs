@@ -37,7 +37,8 @@ public class EdgeExportTests : IDisposable
     {
         if (Directory.Exists(_testDir))
         {
-            try { Directory.Delete(_testDir, true); } catch { }
+            try { Directory.Delete(_testDir, true); }
+            catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException) { }
         }
     }
 
@@ -78,9 +79,14 @@ public class EdgeExportTests : IDisposable
         var result = await JobEndpoints.GetEdgeExportStatusAsync(job.Id, _repository, _configuration, CancellationToken.None);
         Assert.NotNull(result);
 
-        // Expect NotFound result with status NotExported
+        // Expect NotFound result with status NotExported and actionable message
         var notFoundResult = Assert.IsAssignableFrom<IStatusCodeHttpResult>(result);
         Assert.Equal(StatusCodes.Status404NotFound, notFoundResult.StatusCode);
+        var notFoundValue = Assert.IsAssignableFrom<IValueHttpResult>(result);
+        var notFoundPayload = JsonSerializer.SerializeToElement(notFoundValue.Value);
+        Assert.Equal(job.Id, notFoundPayload.GetProperty("jobId").GetString());
+        Assert.Equal("NotExported", notFoundPayload.GetProperty("status").GetString());
+        Assert.Contains("POST", notFoundPayload.GetProperty("message").GetString(), StringComparison.OrdinalIgnoreCase);
     }
 
     [Fact]
@@ -108,6 +114,7 @@ public class EdgeExportTests : IDisposable
 
         var manifestObj = new
         {
+            manifestSchemaVersion = 2,
             jobId = job.Id,
             modelName = "ftaas-edge-job-edge",
             baseModel = "HuggingFaceTB/SmolLM2-135M",
@@ -121,17 +128,71 @@ public class EdgeExportTests : IDisposable
             supportedExecutionProviders = new[] { "webgpu", "wasm" },
             chatTemplate = "smollm2",
             createdAt = DateTimeOffset.UtcNow.ToString("o"),
-            zeroEgressInvariant = true
+            zeroEgressInvariant = true,
+            zeroEgressGuard = new { blockedAttempts = 0, localFilesOnlyEnforced = true }
         };
 
         var manifestJson = JsonSerializer.Serialize(manifestObj);
         var manifestPath = Path.Combine(edgeDir, "edge_model_manifest.json");
         await File.WriteAllTextAsync(manifestPath, manifestJson);
 
-        // Invoke production endpoint handler
+        // Invoke production endpoint handler and verify body + manifest fields
         var result = await JobEndpoints.GetEdgeExportStatusAsync(job.Id, _repository, _configuration, CancellationToken.None);
         var okResult = Assert.IsAssignableFrom<IStatusCodeHttpResult>(result);
         Assert.Equal(StatusCodes.Status200OK, okResult.StatusCode);
+
+        var valueResult = Assert.IsAssignableFrom<IValueHttpResult>(result);
+        var payload = JsonSerializer.SerializeToElement(valueResult.Value);
+        Assert.Equal(job.Id, payload.GetProperty("jobId").GetString());
+        Assert.Equal("Exported", payload.GetProperty("status").GetString());
+        var returnedManifest = payload.GetProperty("manifest");
+        Assert.Equal(job.Id, returnedManifest.GetProperty("jobId").GetString());
+        Assert.Equal("model.onnx", returnedManifest.GetProperty("onnxFileName").GetString());
+        Assert.True(returnedManifest.GetProperty("zeroEgressInvariant").GetBoolean());
+
+        // Negative control: tampered manifest with zeroEgressInvariant=false must fail closed
+        var tamperedJson = JsonSerializer.Serialize(new
+        {
+            manifestSchemaVersion = 2,
+            jobId = job.Id,
+            onnxFileName = "model.onnx",
+            zeroEgressInvariant = false,
+            zeroEgressGuard = new { blockedAttempts = 0 }
+        });
+        await File.WriteAllTextAsync(manifestPath, tamperedJson);
+        var tamperedResult = await JobEndpoints.GetEdgeExportStatusAsync(job.Id, _repository, _configuration, CancellationToken.None);
+        var tamperedStatus = Assert.IsAssignableFrom<IStatusCodeHttpResult>(tamperedResult);
+        Assert.Equal(StatusCodes.Status500InternalServerError, tamperedStatus.StatusCode);
+        var tamperedValue = Assert.IsAssignableFrom<IValueHttpResult>(tamperedResult);
+        var tamperedPayload = JsonSerializer.SerializeToElement(tamperedValue.Value);
+        Assert.Equal("Edge Zero-Egress Invariant Violation", tamperedPayload.GetProperty("title").GetString());
+        Assert.Contains(job.Id, tamperedPayload.GetProperty("detail").GetString(), StringComparison.Ordinal);
+
+        // Negative control: legacy unversioned manifest with hardcoded zeroEgressInvariant=true must fail closed
+        var legacyJson = JsonSerializer.Serialize(new
+        {
+            jobId = job.Id,
+            onnxFileName = "model.onnx",
+            zeroEgressInvariant = true
+        });
+        await File.WriteAllTextAsync(manifestPath, legacyJson);
+        var legacyResult = await JobEndpoints.GetEdgeExportStatusAsync(job.Id, _repository, _configuration, CancellationToken.None);
+        var legacyStatus = Assert.IsAssignableFrom<IStatusCodeHttpResult>(legacyResult);
+        Assert.Equal(StatusCodes.Status500InternalServerError, legacyStatus.StatusCode);
+
+        // Negative control: schema v2 manifest reporting blocked egress attempts must fail closed
+        var blockedJson = JsonSerializer.Serialize(new
+        {
+            manifestSchemaVersion = 2,
+            jobId = job.Id,
+            onnxFileName = "model.onnx",
+            zeroEgressInvariant = true,
+            zeroEgressGuard = new { blockedAttempts = 1 }
+        });
+        await File.WriteAllTextAsync(manifestPath, blockedJson);
+        var blockedResult = await JobEndpoints.GetEdgeExportStatusAsync(job.Id, _repository, _configuration, CancellationToken.None);
+        var blockedStatus = Assert.IsAssignableFrom<IStatusCodeHttpResult>(blockedResult);
+        Assert.Equal(StatusCodes.Status500InternalServerError, blockedStatus.StatusCode);
     }
 
     [Fact]
@@ -162,6 +223,11 @@ public class EdgeExportTests : IDisposable
 
         var badRequestResult = Assert.IsAssignableFrom<IStatusCodeHttpResult>(result);
         Assert.Equal(StatusCodes.Status400BadRequest, badRequestResult.StatusCode);
+        var badRequestValue = Assert.IsAssignableFrom<IValueHttpResult>(result);
+        var badRequestPayload = JsonSerializer.SerializeToElement(badRequestValue.Value);
+        var errMsg = badRequestPayload.GetProperty("error").GetString();
+        Assert.Contains("Training", errMsg, StringComparison.Ordinal);
+        Assert.Contains("Succeeded", errMsg, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -176,6 +242,9 @@ public class EdgeExportTests : IDisposable
 
         var badRequestResult = Assert.IsAssignableFrom<IStatusCodeHttpResult>(result);
         Assert.Equal(StatusCodes.Status400BadRequest, badRequestResult.StatusCode);
+        var badRequestValue = Assert.IsAssignableFrom<IValueHttpResult>(result);
+        var badRequestPayload = JsonSerializer.SerializeToElement(badRequestValue.Value);
+        Assert.Contains("Invalid job ID format", badRequestPayload.GetProperty("error").GetString(), StringComparison.Ordinal);
     }
 
     [Fact]
@@ -202,22 +271,55 @@ public class EdgeExportTests : IDisposable
 
         var manifestJson = JsonSerializer.Serialize(new
         {
+            manifestSchemaVersion = 2,
             jobId = job.Id,
             quantization = "fp32",
-            zeroEgressInvariant = true
+            zeroEgressInvariant = true,
+            zeroEgressGuard = new { blockedAttempts = 0, localFilesOnlyEnforced = true }
         });
         await File.WriteAllTextAsync(Path.Combine(edgeDir, "edge_model_manifest.json"), manifestJson);
         // Write mock model.onnx > 1024 bytes
         await File.WriteAllBytesAsync(Path.Combine(edgeDir, "model.onnx"), new byte[2048]);
 
+        var noSpawnConfig = new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["DATA_ROOT"] = _testDir,
+                ["PYTHON_EXE"] = "/nonexistent/python_must_not_be_spawned"
+            })
+            .Build();
+
         var result = await JobEndpoints.TriggerEdgeExportAsync(
             job.Id,
             _repository,
-            _configuration,
+            noSpawnConfig,
             _telemetry,
             CancellationToken.None);
 
         var okResult = Assert.IsAssignableFrom<IStatusCodeHttpResult>(result);
         Assert.Equal(StatusCodes.Status200OK, okResult.StatusCode);
+
+        var valueResult = Assert.IsAssignableFrom<IValueHttpResult>(result);
+        var payload = JsonSerializer.SerializeToElement(valueResult.Value);
+        Assert.Equal(job.Id, payload.GetProperty("jobId").GetString());
+        Assert.Equal("Exported", payload.GetProperty("status").GetString());
+        Assert.True(payload.GetProperty("manifest").GetProperty("zeroEgressInvariant").GetBoolean());
+
+        // Negative control: cached manifest with zeroEgressInvariant=false must fail closed
+        await File.WriteAllTextAsync(
+            Path.Combine(edgeDir, "edge_model_manifest.json"),
+            JsonSerializer.Serialize(new { jobId = job.Id, quantization = "fp32", zeroEgressInvariant = false }));
+        var badCacheResult = await JobEndpoints.TriggerEdgeExportAsync(
+            job.Id,
+            _repository,
+            noSpawnConfig,
+            _telemetry,
+            CancellationToken.None);
+        var badStatus = Assert.IsAssignableFrom<IStatusCodeHttpResult>(badCacheResult);
+        Assert.Equal(StatusCodes.Status500InternalServerError, badStatus.StatusCode);
+        var badCacheValue = Assert.IsAssignableFrom<IValueHttpResult>(badCacheResult);
+        var badCachePayload = JsonSerializer.SerializeToElement(badCacheValue.Value);
+        Assert.Equal("Edge Zero-Egress Invariant Violation", badCachePayload.GetProperty("title").GetString());
+        Assert.Contains(job.Id, badCachePayload.GetProperty("detail").GetString(), StringComparison.Ordinal);
     }
 }

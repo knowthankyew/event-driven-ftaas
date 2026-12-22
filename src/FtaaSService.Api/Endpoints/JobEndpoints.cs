@@ -337,6 +337,37 @@ public static class JobEndpoints
     internal static bool IsValidJobId(string id) =>
         !string.IsNullOrWhiteSpace(id) && Regex.IsMatch(id, "^[a-zA-Z0-9_-]+$");
 
+    internal static bool HasVerifiedZeroEgressManifest(JsonElement manifest)
+    {
+        if (manifest.ValueKind != JsonValueKind.Object)
+        {
+            return false;
+        }
+        // Require schema version >= 2 so legacy unversioned manifests with hardcoded true fail closed.
+        if (!manifest.TryGetProperty("manifestSchemaVersion", out var versionProp)
+            || versionProp.ValueKind != JsonValueKind.Number
+            || !versionProp.TryGetInt32(out var schemaVersion)
+            || schemaVersion < 2)
+        {
+            return false;
+        }
+        if (!manifest.TryGetProperty("zeroEgressInvariant", out var zeProp)
+            || zeProp.ValueKind != JsonValueKind.True)
+        {
+            return false;
+        }
+        if (!manifest.TryGetProperty("zeroEgressGuard", out var guardProp)
+            || guardProp.ValueKind != JsonValueKind.Object
+            || !guardProp.TryGetProperty("blockedAttempts", out var blockedProp)
+            || blockedProp.ValueKind != JsonValueKind.Number
+            || !blockedProp.TryGetInt32(out var blockedAttempts)
+            || blockedAttempts != 0)
+        {
+            return false;
+        }
+        return true;
+    }
+
     internal static async Task<IResult> GetEdgeExportStatusAsync(
         string id,
         [FromServices] IJobRepository jobRepository,
@@ -369,6 +400,15 @@ public static class JobEndpoints
 
         var json = await File.ReadAllTextAsync(manifestPath, cancellationToken);
         var manifest = JsonSerializer.Deserialize<JsonElement>(json);
+        if (!HasVerifiedZeroEgressManifest(manifest))
+        {
+            return Results.Problem(
+                statusCode: StatusCodes.Status500InternalServerError,
+                title: "Edge Zero-Egress Invariant Violation",
+                detail: $"Edge manifest for job '{id}' failed zeroEgressInvariant verification."
+            );
+        }
+
         return Results.Ok(new 
             { 
                 jobId = id, 
@@ -422,6 +462,15 @@ public static class JobEndpoints
             {
                 var existingContent = await File.ReadAllTextAsync(manifestPath, cancellationToken);
                 var existingManifest = JsonSerializer.Deserialize<JsonElement>(existingContent);
+                if (!HasVerifiedZeroEgressManifest(existingManifest))
+                {
+                    return Results.Problem(
+                        statusCode: StatusCodes.Status500InternalServerError,
+                        title: "Edge Zero-Egress Invariant Violation",
+                        detail: $"Cached edge manifest for job '{id}' failed zeroEgressInvariant verification."
+                    );
+                }
+
                 return Results.Ok(new
                 {
                     jobId = id,

@@ -146,8 +146,9 @@ class TestRecomputeHardening(unittest.TestCase):
         self.assertTrue(ok, errs)
 
     def test_missing_query_details_fails_closed(self):
-        ok, _ = self._check({"full_corpus_benchmark": {"summary": {}}})
+        ok, errs = self._check({"full_corpus_benchmark": {"summary": {}}})
         self.assertFalse(ok)
+        self.assertTrue(any("no full_corpus_benchmark.query_details" in e for e in errs), errs)
 
     def test_wrong_top3_ci_detected(self):
         art = self._artifact()
@@ -173,6 +174,7 @@ class TestRecomputeHardening(unittest.TestCase):
         art["full_corpus_benchmark"]["query_details"][0]["rankings"]["bm25"]["rr"] = 0.25
         ok, errs = self._check(art)
         self.assertFalse(ok)
+        self.assertTrue(any("disagree with rr=0.25" in e for e in errs), errs)
 
     def test_summary_method_without_records_detected(self):
         art = self._artifact()
@@ -284,6 +286,8 @@ class TestHardenedClaimsBackport(unittest.TestCase):
         )
         self.assertFalse(ok_p)
         self.assertGreaterEqual(len(errs_p), 2)
+        self.assertTrue(any("rock solid" in e for e in errs_p), errs_p)
+        self.assertTrue(any("infinitely scalable" in e for e in errs_p), errs_p)
 
     def test_validate_claims_registry_passes_committed_and_catches_orphans(self):
         reg_path = REPO_ROOT / "docs" / "claims_registry.json"

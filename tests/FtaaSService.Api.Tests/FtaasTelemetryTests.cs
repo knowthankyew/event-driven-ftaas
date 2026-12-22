@@ -100,7 +100,7 @@ public sealed class FtaasTelemetryTests
     }
 
     [Fact]
-    public void Burn_ClearsBufferedSpansImmediately()
+    public void Burn_ClearsBufferedSpansImmediately_AndEnforcesTombstone()
     {
         var telemetry = new FtaasTelemetry(_config);
 
@@ -112,21 +112,51 @@ public sealed class FtaasTelemetryTests
         telemetry.Burn();
 
         Assert.Empty(telemetry.GetBufferedSpans());
+
+        // Tombstone invariant: post-Burn RecordSpan calls must be dropped silently.
+        telemetry.RecordSpan("job.post_burn", "job-2", "Queued", 10, new Dictionary<string, object> { ["device"] = "cpu" });
+        Assert.Empty(telemetry.GetBufferedSpans());
     }
 
     [Fact]
     public void GetPrivacyAuditReport_ReportsHonestObservability()
     {
         var telemetry = new FtaasTelemetry(_config);
+        telemetry.RecordSpan("job.audit", "job-1", "Succeeded");
 
         var report = telemetry.GetPrivacyAuditReport();
         Assert.NotNull(report);
 
-        // Reflection or dynamic property check
-        var modeProp = report.GetType().GetProperty("telemetryMode");
-        var isHonestProp = report.GetType().GetProperty("isLocalOnlyHonest");
+        var t = report.GetType();
+        Assert.Equal("memory_only", t.GetProperty("telemetryMode")?.GetValue(report));
+        Assert.Equal(true, t.GetProperty("isLocalOnlyHonest")?.GetValue(report));
+        Assert.Equal(true, t.GetProperty("burnEnabled")?.GetValue(report));
+        Assert.Equal(false, t.GetProperty("allowRawPayloads")?.GetValue(report));
+        Assert.Null(t.GetProperty("otlpEndpoint")?.GetValue(report));
+        Assert.Equal(1, t.GetProperty("activeSpanCount")?.GetValue(report));
+        var egress = Assert.IsType<string>(t.GetProperty("networkEgress")?.GetValue(report));
+        Assert.DoesNotContain("otlp", egress, StringComparison.OrdinalIgnoreCase);
+    }
 
-        Assert.Equal("memory_only", modeProp?.GetValue(report));
-        Assert.Equal(true, isHonestProp?.GetValue(report));
+    [Fact]
+    public void GetPrivacyAuditReport_OtlpMode_ReportsNonLocalEgressNotHonest()
+    {
+        var otlpConfig = new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["Telemetry:Mode"] = "otlp",
+                ["Telemetry:OtlpEndpoint"] = "http://127.0.0.1:4318",
+                ["Privacy:NetworkEgress"] = "allow_otlp",
+                ["Privacy:BurnEnabled"] = "true"
+            })
+            .Build();
+        var telemetry = new FtaasTelemetry(otlpConfig);
+
+        var report = telemetry.GetPrivacyAuditReport();
+        var t = report.GetType();
+        Assert.Equal("otlp", t.GetProperty("telemetryMode")?.GetValue(report));
+        Assert.Equal("http://127.0.0.1:4318", t.GetProperty("otlpEndpoint")?.GetValue(report));
+        Assert.Equal(false, t.GetProperty("isLocalOnlyHonest")?.GetValue(report));
+        Assert.Equal("allow_otlp", t.GetProperty("networkEgress")?.GetValue(report));
     }
 }

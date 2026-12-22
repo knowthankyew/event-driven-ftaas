@@ -307,6 +307,8 @@ class TestClaimsLinter(unittest.TestCase):
         """Verify empirical_context_boundary.json integrity, recompute cap, and verify engine constant."""
         path = DOCS_DIR / "empirical_context_boundary.json"
         if not path.is_file():
+            if os.environ.get("CI"):
+                self.fail("empirical_context_boundary.json is required in CI")
             self.skipTest("empirical_context_boundary.json not yet generated")
 
         raw_text = path.read_text(encoding="utf-8")
@@ -346,6 +348,8 @@ class TestClaimsLinter(unittest.TestCase):
         """Verify empirical_speed_memory.json integrity, model SHAs, and measurements."""
         path = DOCS_DIR / "empirical_speed_memory.json"
         if not path.is_file():
+            if os.environ.get("CI"):
+                self.fail("empirical_speed_memory.json is required in CI")
             self.skipTest("empirical_speed_memory.json not yet generated")
 
         raw_text = path.read_text(encoding="utf-8")
@@ -401,6 +405,8 @@ class TestClaimsLinter(unittest.TestCase):
         # Check if git is available and repo is non-shallow
         git_check = audit_mod._git("rev-parse", "--is-shallow-repository")
         if git_check.returncode != 0 or git_check.stdout.strip() == "true":
+            if os.environ.get("CI"):
+                self.fail("Full non-shallow git checkout is required in CI for architecture diagram freshness")
             self.skipTest("Shallow clone or git unavailable; leaving diagram freshness enforcement to full CI.")
 
         diagram_errors: list[str] = []
@@ -413,6 +419,8 @@ class TestClaimsLinter(unittest.TestCase):
 
         git_check = audit_mod._git("status", "--porcelain")
         if git_check.returncode != 0:
+            if os.environ.get("CI"):
+                self.fail("git executable is required in CI for license governance gate")
             self.skipTest("Git command unavailable in this environment.")
 
         license_errors: list[str] = []

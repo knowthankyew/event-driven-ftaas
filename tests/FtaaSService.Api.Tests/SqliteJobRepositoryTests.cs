@@ -29,7 +29,8 @@ public class SqliteJobRepositoryTests : IDisposable
     {
         if (Directory.Exists(_testDir))
         {
-            try { Directory.Delete(_testDir, true); } catch { }
+            try { Directory.Delete(_testDir, true); }
+            catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException) { }
         }
     }
 

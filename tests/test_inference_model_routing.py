@@ -78,11 +78,13 @@ class TestBasemodelMismatchDetection(unittest.TestCase):
         self.orig_data_root = app.DATA_ROOT
         app.DATA_ROOT = self.data_root
         app.model_store.adapter_cache.clear()
+        app.model_store.peft_model = None
 
     def tearDown(self):
         import app
         app.DATA_ROOT = self.orig_data_root
         app.model_store.adapter_cache.clear()
+        app.model_store.peft_model = None
         self.temp_dir.cleanup()
 
     def _make_adapter(self, base_model_name: str, job_id: str = "test-job-001") -> str:
@@ -102,8 +104,11 @@ class TestBasemodelMismatchDetection(unittest.TestCase):
         import app
         adapter_rel = self._make_adapter("HuggingFaceTB/SmolLM2-135M", "job-smol-match")
         with patch.object(app, "DEFAULT_BASE_MODEL", "HuggingFaceTB/SmolLM2-135M"):
-            with patch("app.PeftModel.from_pretrained", return_value=MagicMock()):
-                app.load_or_get_adapter(adapter_rel)
+            with patch("app.PeftModel.from_pretrained", return_value=MagicMock()) as mock_load:
+                loaded = app.load_or_get_adapter(adapter_rel)
+        mock_load.assert_called_once()
+        self.assertIsNotNone(loaded)
+        self.assertIn(adapter_rel, app.model_store.adapter_cache)
 
     def test_gemma_adapter_against_smollm2_service_is_mismatch(self):
         """Gemma adapter against SmolLM2-loaded service → mismatch detected (409)."""
@@ -130,8 +135,11 @@ class TestBasemodelMismatchDetection(unittest.TestCase):
         import app
         adapter_rel = self._make_adapter("google/gemma-2-2b-it", "job-gemma-match")
         with patch.object(app, "DEFAULT_BASE_MODEL", "google/gemma-2-2b-it"):
-            with patch("app.PeftModel.from_pretrained", return_value=MagicMock()):
-                app.load_or_get_adapter(adapter_rel)
+            with patch("app.PeftModel.from_pretrained", return_value=MagicMock()) as mock_load:
+                loaded = app.load_or_get_adapter(adapter_rel)
+        mock_load.assert_called_once()
+        self.assertIsNotNone(loaded)
+        self.assertIn(adapter_rel, app.model_store.adapter_cache)
 
     def test_bitnet_adapter_against_smollm2_service_is_mismatch(self):
         """BitNet adapter against SmolLM2-loaded service → mismatch detected (409)."""
@@ -148,8 +156,11 @@ class TestBasemodelMismatchDetection(unittest.TestCase):
         import app
         adapter_rel = self._make_adapter("microsoft/BitNet-b1.58-2B-4T", "job-bitnet-match")
         with patch.object(app, "DEFAULT_BASE_MODEL", "microsoft/BitNet-b1.58-2B-4T"):
-            with patch("app.PeftModel.from_pretrained", return_value=MagicMock()):
-                app.load_or_get_adapter(adapter_rel)
+            with patch("app.PeftModel.from_pretrained", return_value=MagicMock()) as mock_load:
+                loaded = app.load_or_get_adapter(adapter_rel)
+        mock_load.assert_called_once()
+        self.assertIsNotNone(loaded)
+        self.assertIn(adapter_rel, app.model_store.adapter_cache)
 
     def test_missing_base_model_field_does_not_trigger_mismatch(self):
         """An adapter_config.json without base_model_name_or_path skips the mismatch check."""
@@ -160,8 +171,11 @@ class TestBasemodelMismatchDetection(unittest.TestCase):
         (adapter_dir / "adapter_config.json").write_text(json.dumps({"peft_type": "LORA"}))
         (adapter_dir / "adapter_model.safetensors").write_bytes(b"A" * (150 * 1024))
         with patch.object(app, "DEFAULT_BASE_MODEL", "HuggingFaceTB/SmolLM2-135M"):
-            with patch("app.PeftModel.from_pretrained", return_value=MagicMock()):
-                app.load_or_get_adapter(adapter_rel)
+            with patch("app.PeftModel.from_pretrained", return_value=MagicMock()) as mock_load:
+                loaded = app.load_or_get_adapter(adapter_rel)
+        mock_load.assert_called_once()
+        self.assertIsNotNone(loaded)
+        self.assertIn(adapter_rel, app.model_store.adapter_cache)
 
 
 class TestHealthzChatTemplate(unittest.TestCase):

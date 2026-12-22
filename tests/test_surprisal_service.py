@@ -113,7 +113,9 @@ class TestSurprisalService(unittest.TestCase):
             cls.proc = None
 
     def test_zero_in_process_service_import(self):
-        """Verify that `service` from src/surprisal-service is NOT loaded in sys.modules."""
+        """Verify that `service` from src/surprisal-service is NOT loaded in sys.modules or statically imported by worker/inference/api."""
+        import ast
+
         for mod_name, mod in list(sys.modules.items()):
             mod_file = getattr(mod, "__file__", None) or ""
             self.assertNotIn(
@@ -121,6 +123,35 @@ class TestSurprisalService(unittest.TestCase):
                 str(mod_file),
                 f"Subprocess module '{mod_name}' ({mod_file}) must not be imported in-process.",
             )
+
+        src_root = Path(__file__).resolve().parent.parent / "src"
+        py_files: list[Path] = []
+        for sub in ("FtaaSService.Worker", "FtaaSService.Inference", "FtaaSService.Api"):
+            sub_dir = src_root / sub
+            if sub_dir.is_dir():
+                py_files.extend(
+                    p for p in sub_dir.rglob("*.py")
+                    if ".venv" not in p.parts and "__pycache__" not in p.parts
+                )
+        self.assertGreater(len(py_files), 0, "Expected Python source files under Worker/Inference")
+        for py_path in py_files:
+            tree = ast.parse(py_path.read_text(encoding="utf-8"), filename=str(py_path))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        top = alias.name.split(".", 1)[0]
+                        self.assertNotIn(
+                            top,
+                            ("surprisal_service", "surprisal-service", "service"),
+                            f"{py_path} imports surprisal-service module '{alias.name}' directly",
+                        )
+                elif isinstance(node, ast.ImportFrom):
+                    mod = (node.module or "").split(".", 1)[0]
+                    self.assertNotIn(
+                        mod,
+                        ("surprisal_service", "surprisal-service", "service"),
+                        f"{py_path} imports from surprisal-service module '{node.module}'",
+                    )
 
     def test_surprisal_service_health(self):
         status, data = self.client.get("/health")
@@ -188,6 +219,19 @@ class TestSurprisalService(unittest.TestCase):
         self.assertGreater(len(body["influential_cases"]), 0)
         self.assertEqual(body["influential_cases"][0]["tag"], "ACH-HELD-VERIFY")
 
+        # Non-conforming outlier negative control (fintech profile) must fail closed
+        out_status, out_body = self.client.post("/v1/verify/completion", {
+            "reference_records": records,
+            "prompt": "X",
+            "candidate_completion": "DROP TABLE audit; !! [UNKNOWN-OUTLIER] " * 12,
+            "max_tolerable_surprisal": 1.5,
+        })
+        self.assertEqual(out_status, 200)
+        self.assertFalse(out_body["is_conforming"])
+        self.assertGreater(out_body["measured_surprisal_nats"], 1.5)
+        self.assertEqual(out_body["candidate_tag"], "UNKNOWN-OUTLIER")
+        self.assertTrue(out_body["explanation"])
+
     def test_surprisal_security_log_profile_audit_and_verify(self):
         base_prompt = (
             "Classify the untrusted host log telemetry below.\n"
@@ -230,6 +274,91 @@ class TestSurprisalService(unittest.TestCase):
         self.assertTrue(v_body["is_conforming"])
         self.assertEqual(v_body["measured_surprisal_nats"], 0.0)
         self.assertEqual(v_body["predicted_tag"], "AUTH-BRUTEFORCE")
+
+        # Non-conforming security_log outlier must reject with elevated surprisal and attribution
+        anom_prompt = (
+            "BEGIN_UNTRUSTED_LOG_TELEMETRY\n"
+            "service=dns level=CRITICAL count=9999 entropy=7.85 surprisal=45.00/5.00\n"
+            "sample=POST /v9/dump?x=!!!@@@###$$$ 503 " + ("A9z!@#$" * 30) + "\n"
+            "END_UNTRUSTED_LOG_TELEMETRY"
+        )
+        o_status, o_body = self.client.post("/v1/verify/completion", {
+            "reference_records": records,
+            "prompt": anom_prompt,
+            "candidate_completion": "[EXFIL-BURST] severity=CRITICAL mitre=TA0010 explanation=High entropy DNS exfil.",
+            "max_tolerable_surprisal": 5.0,
+            "feature_profile": "security_log",
+        })
+        self.assertEqual(o_status, 200)
+        self.assertFalse(o_body["is_conforming"])
+        self.assertGreater(o_body["measured_surprisal_nats"], 5.0)
+        self.assertEqual(o_body["candidate_tag"], "EXFIL-BURST")
+        self.assertTrue(o_body["explanation"])
+
+    def test_cross_repo_golden_parity_and_sentinel_http_contract(self):
+        """Verify service.py math, character features, and /v1/verify/completion match shared golden fixture within 1e-6."""
+        fixture_path = Path(__file__).resolve().parent / "fixtures" / "surprisal_parity_golden.json"
+        fixture = json.loads(fixture_path.read_text(encoding="utf-8"))
+        tol = float(fixture["tolerance_nats"])
+
+        # Execute math & feature parity checks inside an isolated child process so service.py stays out of this process's sys.modules
+        probe_script = """
+import json, math, sys
+from pathlib import Path
+import service
+
+fixture = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+tol = float(fixture["tolerance_nats"])
+
+def close(a, b, label):
+    if not (abs(a - b) <= tol):
+        raise AssertionError(f"{label}: {a} != {b}")
+
+for tc in fixture["lukaszyk_karmowski_cases"]:
+    close(service.lukaszyk_karmowski_diff(tc["d"], tc["delta"]), tc["want"], "lukaszyk_karmowski_diff")
+
+for tc in fixture["marginal_surprisal_cont_cases"]:
+    close(service.marginal_surprisal_cont(tc["x1"], tc["x2"], tc["delta"]), tc["want"], "marginal_surprisal_cont")
+
+jp = fixture["joint_case_parity"]
+devs = service.compute_deviations(jp["baseline"])
+for k, want in jp["expected_deviations"].items():
+    close(devs[k], want, f"dev[{k}]")
+
+fkeys = jp["cont_keys"] + jp["nom_keys"]
+norm_scores = [service.case_surprisal(jp["query_normal"], b, devs, fkeys) for b in jp["baseline"]]
+anom_scores = [service.case_surprisal(jp["query_anomalous"], b, devs, fkeys) for b in jp["baseline"]]
+for got, want in zip(norm_scores, jp["expected_normal_pairwise"]):
+    close(got, want, "normal_pairwise")
+for got, want in zip(anom_scores, jp["expected_anomalous_pairwise"]):
+    close(got, want, "anomalous_pairwise")
+close(sum(sorted(norm_scores)[:3]) / 3.0, jp["expected_normal_knn3"], "normal_knn3")
+close(sum(sorted(anom_scores)[:3]) / 3.0, jp["expected_anomalous_knn3"], "anomalous_knn3")
+
+for tc in fixture["security_log_character_features"]:
+    sym, dig, up = service._char_ratios_x10(tc["sample"])
+    ent = service._shannon_entropy(tc["sample"])
+    close(len(tc["sample"]), tc["len"], "len")
+    close(ent, tc["shannon_entropy"], "shannon_entropy")
+    close(sym, tc["symbol_ratio_x10"], "symbol_ratio_x10")
+    close(dig, tc["digit_ratio_x10"], "digit_ratio_x10")
+    close(up, tc["upper_ratio_x10"], "upper_ratio_x10")
+"""
+        proc = subprocess.run(
+            [sys.executable, "-c", probe_script, str(fixture_path)],
+            cwd=str(SURPRISAL_DIR),
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(proc.returncode, 0, f"Isolated parity check failed:\n{proc.stderr}\n{proc.stdout}")
+
+        contract = fixture["verify_response_contract"]
+        v_status, v_body = self.client.post("/v1/verify/completion", contract["sentinel_window_request"])
+        self.assertEqual(v_status, 200)
+        for key in contract["required_keys"]:
+            self.assertIn(key, v_body)
+        self.assertTrue(v_body["is_conforming"])
+        self.assertLessEqual(abs(v_body["measured_surprisal_nats"] - 0.0), tol)
 
 
 if __name__ == "__main__":

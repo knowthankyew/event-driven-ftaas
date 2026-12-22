@@ -32,7 +32,8 @@ public class DatasetServiceTests : IDisposable
     {
         if (Directory.Exists(_testDataDir))
         {
-            try { Directory.Delete(_testDataDir, true); } catch { }
+            try { Directory.Delete(_testDataDir, true); }
+            catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException) { }
         }
     }
 
@@ -350,6 +351,9 @@ public class DatasetServiceTests : IDisposable
         Assert.Equal(1, result.SurprisalAudit.AblatedCount);
         Assert.Equal(3, result.SurprisalAudit.OriginalCount);
         Assert.Equal(2, result.SurprisalAudit.CleanedCount);
+        Assert.Equal(1, result.HowsoAudit.AblatedCount);
+        Assert.Equal(3, result.HowsoAudit.OriginalCount);
+        Assert.Equal(2, result.HowsoAudit.CleanedCount);
 
         var diskPath = Path.Combine(_testDataDir, result.RelativePath!);
         var lines = await File.ReadAllLinesAsync(diskPath);
@@ -443,6 +447,8 @@ public class DatasetServiceTests : IDisposable
         Assert.Equal("Completed", result.SurprisalPreflightStatus);
         Assert.Equal("Completed", result.HowsoPreflightStatus);
         Assert.Equal(1600, result.SurprisalAudit.OriginalCount);
+        Assert.Equal(1600, result.HowsoAudit.OriginalCount);
+        Assert.Equal(result.SurprisalAudit.CleanedCount, result.HowsoAudit.CleanedCount);
         Assert.Equal(2, invocationCount); // 1000 + 600 = 2 chunks
     }
 

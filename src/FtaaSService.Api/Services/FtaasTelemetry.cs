@@ -33,6 +33,10 @@ public sealed class FtaasTelemetry : IFtaasTelemetry
 
     private readonly IPrivacyTelemetry _inner;
     private readonly byte[] _hmacKey;
+    // Fast-path permanent process-lifetime latch mirroring PrivacyTelemetryService's
+    // synchronized _isBurned tombstone (_burnLock), so concurrent RecordSpan/Burn races
+    // are also closed inside _inner.
+    private int _burned;
 
     public string Mode => _inner.Mode;
     public bool IsBurnEnabled => _inner.IsBurnEnabled;
@@ -80,6 +84,10 @@ public sealed class FtaasTelemetry : IFtaasTelemetry
 
     public void RecordSpan(string name, string jobId, string status, long durationMs = 0, IDictionary<string, object>? attributes = null)
     {
+        if (Volatile.Read(ref _burned) != 0)
+        {
+            return;
+        }
         IDictionary<string, object>? sanitized = attributes;
         if (attributes is not null)
         {
@@ -98,6 +106,8 @@ public sealed class FtaasTelemetry : IFtaasTelemetry
                 sanitized = copied;
             }
         }
+        // Inner PrivacyTelemetryService holds its own lock-guarded _isBurned tombstone,
+        // so spans cannot slip in after _inner.Burn() completes.
         _inner.RecordSpan(name, jobId, status, durationMs, sanitized);
     }
 
@@ -116,6 +126,11 @@ public sealed class FtaasTelemetry : IFtaasTelemetry
 
     public void Burn()
     {
+        if (IsBurnEnabled)
+        {
+            Interlocked.Exchange(ref _burned, 1);
+        }
+        // Permanently clears buffered spans and sets _inner's synchronized _isBurned tombstone.
         _inner.Burn();
     }
 

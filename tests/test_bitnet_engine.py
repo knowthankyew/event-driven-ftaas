@@ -1068,18 +1068,29 @@ class TestBitNetIntegrationLive(unittest.TestCase):
             sandboxed_res = subprocess.run(sandbox_cmd, capture_output=True, text=True)
             self.assertEqual(sandboxed_res.returncode, 7)
 
-            # 3. Assert embed command is actually wrapped when sandbox is enabled
+            # 3. Assert embed command is actually wrapped when sandbox is enabled (unconditional)
             with patch.object(bitnet_engine, "BITNET_SANDBOX_NETWORK_DENY", True):
                 embed_cmd = bitnet_engine.build_bitnet_embed_cmd("/dev/stdin")
                 self.assertEqual(
                     embed_cmd[:3],
                     ["/usr/bin/sandbox-exec", "-p", "(version 1)(allow default)(deny network*)"]
                 )
-                if bitnet_engine.is_bitnet_embed_available():
-                    vec, _ = bitnet_engine.embed_bitnet_sync("Sandboxed embedding test")
-                    self.assertEqual(len(vec), 640)
         finally:
             httpd.shutdown()
+
+    @unittest.skipUnless(
+        sys.platform == "darwin"
+        and Path("/usr/bin/sandbox-exec").is_file()
+        and bitnet_engine.is_bitnet_embed_available(),
+        "macOS sandbox-exec and BitNet embedding binary required for live sandboxed inference test",
+    )
+    def test_darwin_sandbox_live_embed_execution(self):
+        """Verify live BitNet embedding execution succeeds inside the deny-network sandbox profile."""
+        with patch.object(bitnet_engine, "BITNET_SANDBOX_NETWORK_DENY", True):
+            embed_cmd = bitnet_engine.build_bitnet_embed_cmd("/dev/stdin")
+            self.assertEqual(embed_cmd[:3], ["/usr/bin/sandbox-exec", "-p", "(version 1)(allow default)(deny network*)"])
+            vec, _ = bitnet_engine.embed_bitnet_sync("Sandboxed embedding test")
+            self.assertEqual(len(vec), 640)
 
 
 if __name__ == "__main__":

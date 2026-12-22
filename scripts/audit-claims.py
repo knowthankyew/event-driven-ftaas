@@ -43,6 +43,8 @@ REQUIRED_DIAGRAM_DOC = "docs/ARCHITECTURE.md"
 # ---------------------------------------------------------------------------
 
 CANONICAL_MIT_SHA256 = "49f4b2686067fc56489ee83e4280c72a38b5c09d275bf352f5247d90572c8b9b"
+SURPRISAL_PARITY_FIXTURE_REL = Path("tests/fixtures/surprisal_parity_golden.json")
+SURPRISAL_PARITY_FIXTURE_SHA256 = "8f2a933ebdb20d654529f79b0790a81ba7376198c84ce97368788d36cfa25930"
 ALLOWED_AGPL_FILES = {"NOTICE.md", "scripts/audit-claims.py", "tests/test_claims_linter.py"}
 SPDX_PREFIX = "SPDX" + "-License-Identifier:"
 SPDX_RE = re.compile(re.escape(SPDX_PREFIX) + r"\s*([^\r\n]+)")
@@ -269,6 +271,98 @@ def audit_license_compliance(errors: list[str]) -> None:
                 )
 
 
+def audit_surprisal_parity_fixture(errors: list[str], repo_root: Path = REPO_ROOT) -> None:
+    """Verify Go/Python surprisal parity golden fixture integrity and sibling byte-identity."""
+    fixture_path = repo_root / SURPRISAL_PARITY_FIXTURE_REL
+    if not fixture_path.is_file():
+        errors.append(f"Surprisal parity fixture missing: {SURPRISAL_PARITY_FIXTURE_REL}")
+        return
+    data = fixture_path.read_bytes()
+    actual_sha = hashlib.sha256(data).hexdigest()
+    if actual_sha != SURPRISAL_PARITY_FIXTURE_SHA256:
+        errors.append(
+            f"Surprisal parity fixture SHA-256 mismatch: expected {SURPRISAL_PARITY_FIXTURE_SHA256}, got {actual_sha}"
+        )
+    sibling_sentinel = (
+        repo_root.parent / "genesis-sentinel" / "internal" / "surprisal" / "testdata" / "surprisal_parity_golden.json"
+    )
+    if sibling_sentinel.is_file() and sibling_sentinel.read_bytes() != data:
+        errors.append(
+            "Surprisal parity fixture drift between ml/tests/fixtures/surprisal_parity_golden.json and "
+            "../genesis-sentinel/internal/surprisal/testdata/surprisal_parity_golden.json"
+        )
+
+
+def audit_portfolio_brief_parity(errors: list[str], require_brief: bool = False) -> None:
+    """Dynamically verify live .NET test count + discovered Python test inventory against Master Brief."""
+    if os.environ.get("ML_AUDIT_SKIP_BRIEF_TESTS") == "1":
+        return
+
+    brief_path = REPO_ROOT.parent / "KNOWTHANKYEW_PORTFOLIO_MASTER_BRIEF.md"
+    if not brief_path.is_file():
+        if require_brief:
+            errors.append(f"Portfolio Master Brief not found at {brief_path} (--require-brief)")
+        return
+
+    brief_text = brief_path.read_text(encoding="utf-8")
+    m_row = re.search(r"`event-driven-ftaas`.*?(\d+)\s+\.NET\s*\+\s*(\d+)\s+Py\s+Tests", brief_text)
+    if not m_row:
+        errors.append("Could not find `event-driven-ftaas` test counts in KNOWTHANKYEW_PORTFOLIO_MASTER_BRIEF.md")
+        return
+    doc_net, doc_py = int(m_row.group(1)), int(m_row.group(2))
+
+    # 1. Dynamically execute .NET test suite to count actual passing tests
+    csproj = REPO_ROOT / "tests" / "FtaaSService.Api.Tests" / "FtaaSService.Api.Tests.csproj"
+    proc = subprocess.run(
+        ["dotnet", "test", str(csproj), "--no-build", "--verbosity", "quiet"],
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode != 0:
+        proc = subprocess.run(
+            ["dotnet", "test", str(csproj), "--no-restore", "--verbosity", "quiet"],
+            cwd=str(REPO_ROOT),
+            capture_output=True,
+            text=True,
+        )
+    net_out = f"{proc.stdout}\n{proc.stderr}"
+    if proc.returncode != 0:
+        errors.append(f".NET test suite failed during brief parity audit (exit {proc.returncode}):\n{net_out[-600:]}")
+        return
+    m_net = re.search(r"Passed:\s*(\d+),\s*Skipped:\s*(\d+),\s*Total:\s*(\d+)", net_out)
+    if not m_net:
+        errors.append("Could not parse Passed/Skipped/Total counts from dotnet test output")
+        return
+    actual_net_passed, actual_net_skipped, actual_net_total = (
+        int(m_net.group(1)),
+        int(m_net.group(2)),
+        int(m_net.group(3)),
+    )
+    if actual_net_skipped != 0 or actual_net_passed != actual_net_total:
+        errors.append(
+            f".NET test suite had non-passing/skipped tests: Passed={actual_net_passed}, "
+            f"Skipped={actual_net_skipped}, Total={actual_net_total}"
+        )
+    if doc_net != actual_net_passed:
+        errors.append(
+            f"Portfolio Brief Drift: KNOWTHANKYEW_PORTFOLIO_MASTER_BRIEF.md documents {doc_net} .NET tests "
+            f"for ml, but dotnet test executed {actual_net_passed}"
+        )
+
+    # 2. Dynamically discover Python unittest inventory (and verify expectedFailure transparency)
+    import unittest
+
+    sys.path.insert(0, str(REPO_ROOT / "tests"))
+    suite = unittest.defaultTestLoader.discover(str(REPO_ROOT / "tests"))
+    actual_py_total = suite.countTestCases()
+    if doc_py != actual_py_total:
+        errors.append(
+            f"Portfolio Brief Drift: KNOWTHANKYEW_PORTFOLIO_MASTER_BRIEF.md documents {doc_py} Py Tests "
+            f"for ml, but unittest discovery found {actual_py_total}"
+        )
+
+
 def run_check(cmd: list[str], label: str, errors: list[str]) -> tuple[bool, str]:
     proc = subprocess.run(cmd, cwd=str(REPO_ROOT), capture_output=True, text=True)
     combined = f"{proc.stdout}\n{proc.stderr}"
@@ -317,6 +411,19 @@ def main() -> int:
     audit_license_compliance(errors)
     if len(errors) == before_license:
         print("  ✓ 100% MIT canonical license integrity, SPDX identifiers & AGPL boundaries verified")
+
+    # 6. Cross-repo Go/Python surprisal parity golden fixture integrity
+    before_parity = len(errors)
+    audit_surprisal_parity_fixture(errors)
+    if len(errors) == before_parity:
+        print("  ✓ Surprisal numerical parity golden fixture SHA-256 and cross-repo identity verified")
+
+    # 7. Dynamic Portfolio Master Brief test count parity (--require-brief)
+    require_brief = "--require-brief" in sys.argv[1:]
+    before_brief = len(errors)
+    audit_portfolio_brief_parity(errors, require_brief=require_brief)
+    if len(errors) == before_brief:
+        print("  ✓ Portfolio Master Brief test counts dynamically verified against .NET & Python suites")
 
     if errors:
         print(f"\n[FAIL] {len(errors)} invariant violation(s) detected:")

@@ -1,8 +1,12 @@
 import os
 import json
+import types
+import socket
 import shutil
 import tempfile
 import unittest
+import urllib.request
+from unittest import mock
 import sys
 from pathlib import Path
 
@@ -69,7 +73,12 @@ class TestOnnxExporter(unittest.TestCase):
         self.assertEqual(manifest["architecture"], "CausalLM")
         self.assertEqual(manifest["quantization"], "fp32")
         self.assertEqual(manifest["supportedExecutionProviders"], ["webgpu", "wasm"])
+        self.assertEqual(manifest["manifestSchemaVersion"], 2)
         self.assertTrue(manifest["zeroEgressInvariant"])
+        self.assertEqual(manifest["zeroEgressGuard"]["blockedAttempts"], 0)
+        self.assertTrue(manifest["zeroEgressGuard"]["localFilesOnlyEnforced"])
+        self.assertIn("socket.getaddrinfo", manifest["zeroEgressGuard"]["enforcedHooks"])
+        self.assertIn("socket.sendto", manifest["zeroEgressGuard"]["enforcedHooks"])
         self.assertIn("onnxSha256", manifest)
         
         # Verify files generated in output directory
@@ -84,6 +93,167 @@ class TestOnnxExporter(unittest.TestCase):
         # Verify sha256 calculation
         expected_sha = compute_file_sha256(onnx_path)
         self.assertEqual(manifest["onnxSha256"], expected_sha)
+
+        orig_connect = socket.socket.connect
+        orig_connect_ex = socket.socket.connect_ex
+        orig_create_conn = socket.create_connection
+        orig_getaddrinfo = socket.getaddrinfo
+        orig_sendto = socket.socket.sendto
+        orig_urlopen = urllib.request.urlopen
+        orig_hf_offline = os.environ.get("HF_HUB_OFFLINE")
+        orig_tf_offline = os.environ.get("TRANSFORMERS_OFFLINE")
+
+        # Negative control 1: outbound socket/urllib/DNS/UDP calls during export fail closed, write no manifest, and restore state
+        blocked_out = self.data_root / "blocked_egress_out"
+
+        def _egress_attempt(*_args, **_kwargs):
+            socket.create_connection(("huggingface.co", 443), timeout=1)
+
+        with mock.patch("exporter.compute_file_sha256", side_effect=_egress_attempt):
+            with self.assertRaisesRegex(RuntimeError, "Zero-egress violation"):
+                export_to_edge_onnx(job_id=self.job_id, output_dir=blocked_out, quantize=False, mock_for_test=True)
+        self.assertFalse((blocked_out / "edge_model_manifest.json").exists())
+        self.assertIs(socket.socket.connect, orig_connect)
+        self.assertIs(socket.socket.connect_ex, orig_connect_ex)
+        self.assertIs(socket.create_connection, orig_create_conn)
+        self.assertIs(socket.getaddrinfo, orig_getaddrinfo)
+        self.assertIs(socket.socket.sendto, orig_sendto)
+        self.assertIs(urllib.request.urlopen, orig_urlopen)
+        self.assertEqual(os.environ.get("HF_HUB_OFFLINE"), orig_hf_offline)
+        self.assertEqual(os.environ.get("TRANSFORMERS_OFFLINE"), orig_tf_offline)
+
+        def _dns_attempt(*_args, **_kwargs):
+            socket.getaddrinfo("huggingface.co", 443)
+
+        with mock.patch("exporter.compute_file_sha256", side_effect=_dns_attempt):
+            with self.assertRaisesRegex(RuntimeError, "Zero-egress violation"):
+                export_to_edge_onnx(job_id=self.job_id, output_dir=blocked_out, quantize=False, mock_for_test=True)
+        self.assertFalse((blocked_out / "edge_model_manifest.json").exists())
+        self.assertIs(socket.getaddrinfo, orig_getaddrinfo)
+
+        def _udp_attempt(*_args, **_kwargs):
+            udp_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            try:
+                udp_sock.sendto(b"leak", ("93.184.216.34", 53))
+            finally:
+                udp_sock.close()
+
+        with mock.patch("exporter.compute_file_sha256", side_effect=_udp_attempt):
+            with self.assertRaisesRegex(RuntimeError, "Zero-egress violation"):
+                export_to_edge_onnx(job_id=self.job_id, output_dir=blocked_out, quantize=False, mock_for_test=True)
+        self.assertFalse((blocked_out / "edge_model_manifest.json").exists())
+        self.assertIs(socket.socket.sendto, orig_sendto)
+
+        def _http_attempt(*_args, **_kwargs):
+            urllib.request.urlopen("https://huggingface.co/api/models")
+
+        with mock.patch("exporter.compute_file_sha256", side_effect=_http_attempt):
+            with self.assertRaisesRegex(RuntimeError, "Zero-egress violation"):
+                export_to_edge_onnx(job_id=self.job_id, output_dir=blocked_out, quantize=False, mock_for_test=True)
+        self.assertFalse((blocked_out / "edge_model_manifest.json").exists())
+        self.assertIs(urllib.request.urlopen, orig_urlopen)
+
+        # Concurrency check: sibling worker thread loopback I/O and env vars are NOT affected by exporter guard
+        import threading
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(1)
+        port = srv.getsockname()[1]
+        thread_result = {"ok": False, "err": None, "hf_offline": "UNSET"}
+
+        def _concurrent_loopback_peer():
+            try:
+                thread_result["hf_offline"] = os.environ.get("HF_HUB_OFFLINE")
+                with socket.create_connection(("127.0.0.1", port), timeout=2) as cli:
+                    cli.sendall(b"ping")
+                thread_result["ok"] = True
+            except Exception as exc:
+                thread_result["err"] = str(exc)
+
+        def _compute_during_thread_check(path):
+            peer = threading.Thread(target=_concurrent_loopback_peer)
+            peer.start()
+            conn, _ = srv.accept()
+            with conn:
+                conn.recv(4)
+            peer.join(timeout=3)
+            return compute_file_sha256(path)
+
+        try:
+            with mock.patch("exporter.compute_file_sha256", side_effect=_compute_during_thread_check):
+                concurrent_res = export_to_edge_onnx(
+                    job_id=self.job_id,
+                    output_dir=self.data_root / "concurrent_out",
+                    quantize=False,
+                    mock_for_test=True,
+                )
+        finally:
+            srv.close()
+
+        self.assertTrue(thread_result["ok"], f"Sibling thread blocked by exporter guard: {thread_result['err']}")
+        self.assertEqual(thread_result["hf_offline"], orig_hf_offline)
+        self.assertTrue(concurrent_res["manifest"]["zeroEgressInvariant"])
+
+        # Positive control on non-mock path: verifies local_files_only=True is enforced without mutating global env
+        offline_out = self.data_root / "offline_nonmock_out"
+        observed_calls = []
+
+        class _FakeTokenizer:
+            @classmethod
+            def from_pretrained(cls, *args, **kwargs):
+                observed_calls.append(("tokenizer", kwargs.get("local_files_only")))
+                return object()
+
+        class _FakeMerged:
+            def eval(self):
+                return None
+
+        class _FakePeft:
+            @classmethod
+            def from_pretrained(cls, *_args, **kwargs):
+                observed_calls.append(("peft", kwargs.get("local_files_only")))
+                return cls()
+
+            def merge_and_unload(self):
+                return _FakeMerged()
+
+        class _FakeAutoModel:
+            @classmethod
+            def from_pretrained(cls, *args, **kwargs):
+                observed_calls.append(("base_model", kwargs.get("local_files_only")))
+                return object()
+
+        fake_transformers = types.ModuleType("transformers")
+        fake_transformers.AutoTokenizer = _FakeTokenizer
+        fake_transformers.AutoModelForCausalLM = _FakeAutoModel
+        fake_peft = types.ModuleType("peft")
+        fake_peft.PeftModel = _FakePeft
+        fake_onnx = types.ModuleType("onnx")
+        fake_onnx.checker = types.SimpleNamespace(check_model=lambda _p: None)
+
+        def _fake_torch_export(_model, _args, path, **_kwargs):
+            Path(path).write_bytes(b"FAKE_ONNX_MODEL" * 100)
+
+        with mock.patch.dict(
+            sys.modules,
+            {"transformers": fake_transformers, "peft": fake_peft, "onnx": fake_onnx},
+        ), mock.patch("exporter.torch.onnx.export", side_effect=_fake_torch_export):
+            nonmock_res = export_to_edge_onnx(
+                job_id=self.job_id,
+                output_dir=offline_out,
+                quantize=False,
+                mock_for_test=False,
+            )
+
+        self.assertTrue(nonmock_res["manifest"]["zeroEgressInvariant"])
+        self.assertEqual(
+            observed_calls,
+            [
+                ("tokenizer", True),
+                ("base_model", True),
+                ("peft", True),
+            ],
+        )
 
     def test_invalid_job_id_raises_value_error(self):
         with self.assertRaises(ValueError):
