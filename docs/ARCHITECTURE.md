@@ -1,6 +1,6 @@
 <!-- diagram-meta
-  last-validated: 2026-11-26
-  validated-commit: e3a070d
+  last-validated: 2026-12-22
+  validated-commit: 103ed76
   covers: [src/**, tests/**, scripts/**]
   generated-by: manual
 -->
