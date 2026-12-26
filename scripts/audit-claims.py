@@ -367,10 +367,10 @@ def audit_portfolio_brief_parity(errors: list[str], require_brief: bool = False)
         errors.append(f"Could not parse 'Ran N tests' from Python unittest output:\n{py_out[-600:]}")
         return
     actual_py_total = int(m_ran.group(1))
-    m_skip = re.search(r"skipped=(\d+)", py_out)
-    m_xfail = re.search(r"expected failures=(\d+)", py_out)
-    m_fail = re.search(r"failures=(\d+)", py_out)
-    m_err = re.search(r"errors=(\d+)", py_out)
+    m_skip = re.search(r"\bskipped=(\d+)", py_out)
+    m_xfail = re.search(r"\bexpected failures=(\d+)", py_out)
+    m_fail = re.search(r"(?<!expected )\bfailures=(\d+)", py_out)
+    m_err = re.search(r"\berrors=(\d+)", py_out)
     py_skipped = int(m_skip.group(1)) if m_skip else 0
     py_xfail = int(m_xfail.group(1)) if m_xfail else 0
     py_failures = int(m_fail.group(1)) if m_fail else 0
