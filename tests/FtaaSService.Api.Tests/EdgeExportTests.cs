@@ -6,16 +6,27 @@ using FtaaSService.Api.Storage;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Http.HttpResults;
 using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.FileProviders;
+using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging.Abstractions;
 
 namespace FtaaSService.Api.Tests;
 
 public class EdgeExportTests : IDisposable
 {
+    private sealed class StubHostEnvironment(string environmentName) : IHostEnvironment
+    {
+        public string EnvironmentName { get; set; } = environmentName;
+        public string ApplicationName { get; set; } = "FtaaSService.Api.Tests";
+        public string ContentRootPath { get; set; } = Directory.GetCurrentDirectory();
+        public IFileProvider ContentRootFileProvider { get; set; } = new NullFileProvider();
+    }
     private readonly string _testDir;
     private readonly SqliteJobRepository _repository;
     private readonly IConfiguration _configuration;
     private readonly IFtaasTelemetry _telemetry;
+
+    private const string TestManifestHmacKey = "test-edge-manifest-hmac-key-0123456789";
 
     public EdgeExportTests()
     {
@@ -25,7 +36,8 @@ public class EdgeExportTests : IDisposable
         _configuration = new ConfigurationBuilder()
             .AddInMemoryCollection(new Dictionary<string, string?>
             {
-                ["DATA_ROOT"] = _testDir
+                ["DATA_ROOT"] = _testDir,
+                ["FTAAS_MANIFEST_HMAC_KEY"] = TestManifestHmacKey
             })
             .Build();
 
@@ -112,6 +124,9 @@ public class EdgeExportTests : IDisposable
         var edgeDir = Path.Combine(_testDir, "artifacts", job.Id, "edge_onnx");
         Directory.CreateDirectory(edgeDir);
 
+        var validSha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        var validKeyBytes = System.Text.Encoding.UTF8.GetBytes(TestManifestHmacKey);
+        var validSig = JobEndpoints.ComputeManifestSignature(job.Id, validSha, 2, true, 0, validKeyBytes);
         var manifestObj = new
         {
             manifestSchemaVersion = 2,
@@ -123,13 +138,15 @@ public class EdgeExportTests : IDisposable
             adapterSizeBytes = 1858776,
             onnxFileName = "model.onnx",
             onnxSizeBytes = 1024 * 500,
+            onnxSha256 = validSha,
             quantization = "q4",
             contextLength = 2048,
             supportedExecutionProviders = new[] { "webgpu", "wasm" },
             chatTemplate = "smollm2",
             createdAt = DateTimeOffset.UtcNow.ToString("o"),
             zeroEgressInvariant = true,
-            zeroEgressGuard = new { blockedAttempts = 0, localFilesOnlyEnforced = true }
+            zeroEgressGuard = new { blockedAttempts = 0, localFilesOnlyEnforced = true },
+            manifestSignature = validSig
         };
 
         var manifestJson = JsonSerializer.Serialize(manifestObj);
@@ -150,25 +167,44 @@ public class EdgeExportTests : IDisposable
         Assert.Equal("model.onnx", returnedManifest.GetProperty("onnxFileName").GetString());
         Assert.True(returnedManifest.GetProperty("zeroEgressInvariant").GetBoolean());
 
-        // Negative control: tampered manifest with zeroEgressInvariant=false must fail closed
+        // Negative control: tampered manifest with zeroEgressInvariant=false must fail closed with 409 re-export required
         var tamperedJson = JsonSerializer.Serialize(new
         {
             manifestSchemaVersion = 2,
             jobId = job.Id,
             onnxFileName = "model.onnx",
+            onnxSha256 = validSha,
             zeroEgressInvariant = false,
-            zeroEgressGuard = new { blockedAttempts = 0 }
+            zeroEgressGuard = new { blockedAttempts = 0 },
+            manifestSignature = JobEndpoints.ComputeManifestSignature(job.Id, validSha, 2, false, 0, validKeyBytes)
         });
         await File.WriteAllTextAsync(manifestPath, tamperedJson);
         var tamperedResult = await JobEndpoints.GetEdgeExportStatusAsync(job.Id, _repository, _configuration, CancellationToken.None);
         var tamperedStatus = Assert.IsAssignableFrom<IStatusCodeHttpResult>(tamperedResult);
-        Assert.Equal(StatusCodes.Status500InternalServerError, tamperedStatus.StatusCode);
+        Assert.Equal(StatusCodes.Status409Conflict, tamperedStatus.StatusCode);
         var tamperedValue = Assert.IsAssignableFrom<IValueHttpResult>(tamperedResult);
         var tamperedPayload = JsonSerializer.SerializeToElement(tamperedValue.Value);
-        Assert.Equal("Edge Zero-Egress Invariant Violation", tamperedPayload.GetProperty("title").GetString());
+        Assert.Equal("Edge Manifest Re-Export Required", tamperedPayload.GetProperty("title").GetString());
         Assert.Contains(job.Id, tamperedPayload.GetProperty("detail").GetString(), StringComparison.Ordinal);
+        Assert.Contains("re-export", tamperedPayload.GetProperty("detail").GetString(), StringComparison.OrdinalIgnoreCase);
 
-        // Negative control: legacy unversioned manifest with hardcoded zeroEgressInvariant=true must fail closed
+        // Negative control: validly signed swallowed-egress manifest (zeroEgressInvariant=false, blockedAttempts=1) must return 409
+        var swallowedJson = JsonSerializer.Serialize(new
+        {
+            manifestSchemaVersion = 2,
+            jobId = job.Id,
+            onnxFileName = "model.onnx",
+            onnxSha256 = validSha,
+            zeroEgressInvariant = false,
+            zeroEgressGuard = new { blockedAttempts = 1 },
+            manifestSignature = JobEndpoints.ComputeManifestSignature(job.Id, validSha, 2, false, 1, validKeyBytes)
+        });
+        await File.WriteAllTextAsync(manifestPath, swallowedJson);
+        var swallowedStatus = Assert.IsAssignableFrom<IStatusCodeHttpResult>(
+            await JobEndpoints.GetEdgeExportStatusAsync(job.Id, _repository, _configuration, CancellationToken.None));
+        Assert.Equal(StatusCodes.Status409Conflict, swallowedStatus.StatusCode);
+
+        // Negative control: legacy unversioned manifest with hardcoded zeroEgressInvariant=true must return 409
         var legacyJson = JsonSerializer.Serialize(new
         {
             jobId = job.Id,
@@ -178,21 +214,104 @@ public class EdgeExportTests : IDisposable
         await File.WriteAllTextAsync(manifestPath, legacyJson);
         var legacyResult = await JobEndpoints.GetEdgeExportStatusAsync(job.Id, _repository, _configuration, CancellationToken.None);
         var legacyStatus = Assert.IsAssignableFrom<IStatusCodeHttpResult>(legacyResult);
-        Assert.Equal(StatusCodes.Status500InternalServerError, legacyStatus.StatusCode);
+        Assert.Equal(StatusCodes.Status409Conflict, legacyStatus.StatusCode);
 
-        // Negative control: schema v2 manifest reporting blocked egress attempts must fail closed
+        // Negative control: schema v2 manifest reporting blocked egress attempts must return 409
         var blockedJson = JsonSerializer.Serialize(new
         {
             manifestSchemaVersion = 2,
             jobId = job.Id,
             onnxFileName = "model.onnx",
+            onnxSha256 = validSha,
             zeroEgressInvariant = true,
-            zeroEgressGuard = new { blockedAttempts = 1 }
+            zeroEgressGuard = new { blockedAttempts = 1 },
+            manifestSignature = JobEndpoints.ComputeManifestSignature(job.Id, validSha, 2, true, 1, validKeyBytes)
         });
         await File.WriteAllTextAsync(manifestPath, blockedJson);
         var blockedResult = await JobEndpoints.GetEdgeExportStatusAsync(job.Id, _repository, _configuration, CancellationToken.None);
         var blockedStatus = Assert.IsAssignableFrom<IStatusCodeHttpResult>(blockedResult);
-        Assert.Equal(StatusCodes.Status500InternalServerError, blockedStatus.StatusCode);
+        Assert.Equal(StatusCodes.Status409Conflict, blockedStatus.StatusCode);
+
+        // Negative control: missing manifestSignature must return 409
+        var unsignedJson = JsonSerializer.Serialize(new
+        {
+            manifestSchemaVersion = 2,
+            jobId = job.Id,
+            onnxFileName = "model.onnx",
+            onnxSha256 = validSha,
+            zeroEgressInvariant = true,
+            zeroEgressGuard = new { blockedAttempts = 0 }
+        });
+        await File.WriteAllTextAsync(manifestPath, unsignedJson);
+        var unsignedStatus = Assert.IsAssignableFrom<IStatusCodeHttpResult>(
+            await JobEndpoints.GetEdgeExportStatusAsync(job.Id, _repository, _configuration, CancellationToken.None));
+        Assert.Equal(StatusCodes.Status409Conflict, unsignedStatus.StatusCode);
+
+        // Negative control: wrong-key forged manifestSignature must return 409
+        var wrongKeySig = JobEndpoints.ComputeManifestSignature(
+            job.Id, validSha, 2, true, 0, System.Text.Encoding.UTF8.GetBytes("attacker-forged-key"));
+        var forgedJson = JsonSerializer.Serialize(new
+        {
+            manifestSchemaVersion = 2,
+            jobId = job.Id,
+            onnxFileName = "model.onnx",
+            onnxSha256 = validSha,
+            zeroEgressInvariant = true,
+            zeroEgressGuard = new { blockedAttempts = 0 },
+            manifestSignature = wrongKeySig
+        });
+        await File.WriteAllTextAsync(manifestPath, forgedJson);
+        var forgedStatus = Assert.IsAssignableFrom<IStatusCodeHttpResult>(
+            await JobEndpoints.GetEdgeExportStatusAsync(job.Id, _repository, _configuration, CancellationToken.None));
+        Assert.Equal(StatusCodes.Status409Conflict, forgedStatus.StatusCode);
+
+        // Negative control: tampered onnxSha256 after signing must return 409
+        var tamperedShaJson = JsonSerializer.Serialize(new
+        {
+            manifestSchemaVersion = 2,
+            jobId = job.Id,
+            onnxFileName = "model.onnx",
+            onnxSha256 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            zeroEgressInvariant = true,
+            zeroEgressGuard = new { blockedAttempts = 0 },
+            manifestSignature = validSig
+        });
+        await File.WriteAllTextAsync(manifestPath, tamperedShaJson);
+        var tamperedShaStatus = Assert.IsAssignableFrom<IStatusCodeHttpResult>(
+            await JobEndpoints.GetEdgeExportStatusAsync(job.Id, _repository, _configuration, CancellationToken.None));
+        Assert.Equal(StatusCodes.Status409Conflict, tamperedShaStatus.StatusCode);
+
+        // Cross-language canonical HMAC parity vectors (pinned identically in test_onnx_exporter.py)
+        var parityKeyBytes = System.Text.Encoding.UTF8.GetBytes("kty-manifest-parity-test-key");
+        Assert.Equal(
+            "36512fb13a6bdda609cdff491a0e41a917e64a7f8f2e79d7e978fd50971247c2",
+            JobEndpoints.ComputeManifestSignature(
+                "parity-job-001",
+                "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                2,
+                true,
+                0,
+                parityKeyBytes));
+        Assert.Equal(
+            "a78f66a45b99fccdac323482bea5d768fe176bed51b89ec75154697deae462ef",
+            JobEndpoints.ComputeManifestSignature(
+                "parity-job-002",
+                "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210",
+                2,
+                false,
+                2,
+                parityKeyBytes));
+
+        // Startup fail-fast validation: FTAAS_MANIFEST_HMAC_KEY required outside Development
+        var emptyConfig = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>()).Build();
+        Assert.Throws<InvalidOperationException>(() =>
+            JobEndpoints.ValidateManifestHmacConfiguration(emptyConfig, new StubHostEnvironment("Production")));
+        var prodWithKeyEx = Record.Exception(() =>
+            JobEndpoints.ValidateManifestHmacConfiguration(_configuration, new StubHostEnvironment("Production")));
+        Assert.Null(prodWithKeyEx);
+        var devWithoutKeyEx = Record.Exception(() =>
+            JobEndpoints.ValidateManifestHmacConfiguration(emptyConfig, new StubHostEnvironment("Development")));
+        Assert.Null(devWithoutKeyEx);
     }
 
     [Fact]
@@ -269,13 +388,18 @@ public class EdgeExportTests : IDisposable
         var edgeDir = Path.Combine(_testDir, "artifacts", job.Id, "edge_onnx");
         Directory.CreateDirectory(edgeDir);
 
+        var cachedSha = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+        var cachedSig = JobEndpoints.ComputeManifestSignature(
+            job.Id, cachedSha, 2, true, 0, System.Text.Encoding.UTF8.GetBytes(TestManifestHmacKey));
         var manifestJson = JsonSerializer.Serialize(new
         {
             manifestSchemaVersion = 2,
             jobId = job.Id,
             quantization = "fp32",
+            onnxSha256 = cachedSha,
             zeroEgressInvariant = true,
-            zeroEgressGuard = new { blockedAttempts = 0, localFilesOnlyEnforced = true }
+            zeroEgressGuard = new { blockedAttempts = 0, localFilesOnlyEnforced = true },
+            manifestSignature = cachedSig
         });
         await File.WriteAllTextAsync(Path.Combine(edgeDir, "edge_model_manifest.json"), manifestJson);
         // Write mock model.onnx > 1024 bytes
@@ -285,7 +409,8 @@ public class EdgeExportTests : IDisposable
             .AddInMemoryCollection(new Dictionary<string, string?>
             {
                 ["DATA_ROOT"] = _testDir,
-                ["PYTHON_EXE"] = "/nonexistent/python_must_not_be_spawned"
+                ["PYTHON_EXE"] = "/nonexistent/python_must_not_be_spawned",
+                ["FTAAS_MANIFEST_HMAC_KEY"] = TestManifestHmacKey
             })
             .Build();
 
@@ -316,10 +441,10 @@ public class EdgeExportTests : IDisposable
             _telemetry,
             CancellationToken.None);
         var badStatus = Assert.IsAssignableFrom<IStatusCodeHttpResult>(badCacheResult);
-        Assert.Equal(StatusCodes.Status500InternalServerError, badStatus.StatusCode);
+        Assert.Equal(StatusCodes.Status409Conflict, badStatus.StatusCode);
         var badCacheValue = Assert.IsAssignableFrom<IValueHttpResult>(badCacheResult);
         var badCachePayload = JsonSerializer.SerializeToElement(badCacheValue.Value);
-        Assert.Equal("Edge Zero-Egress Invariant Violation", badCachePayload.GetProperty("title").GetString());
+        Assert.Equal("Edge Manifest Re-Export Required", badCachePayload.GetProperty("title").GetString());
         Assert.Contains(job.Id, badCachePayload.GetProperty("detail").GetString(), StringComparison.Ordinal);
     }
 }

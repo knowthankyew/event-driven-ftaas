@@ -90,16 +90,65 @@ class TestOnnxExporter(unittest.TestCase):
         self.assertTrue(onnx_path.exists())
         self.assertTrue(tok_path.exists())
 
-        # Verify sha256 calculation
+        # Verify sha256 calculation and keyed HMAC manifestSignature
         expected_sha = compute_file_sha256(onnx_path)
         self.assertEqual(manifest["onnxSha256"], expected_sha)
+
+        import hmac as _hmac
+        import hashlib as _hashlib
+        import subprocess as _subprocess
+        from exporter import compute_manifest_signature
+        test_key = "test-manifest-hmac-key-v2"
+        with mock.patch.dict(os.environ, {"FTAAS_MANIFEST_HMAC_KEY": test_key}):
+            signed_res = export_to_edge_onnx(job_id=self.job_id, output_dir=out_dir, quantize=False, mock_for_test=True)
+        signed_manifest = signed_res["manifest"]
+        expected_sig = _hmac.new(
+            test_key.encode("utf-8"),
+            f"v2|{self.job_id}|{signed_manifest['onnxSha256']}|2|true|0".encode("utf-8"),
+            _hashlib.sha256,
+        ).hexdigest()
+        self.assertEqual(signed_manifest["manifestSignature"], expected_sig)
+        with mock.patch.dict(os.environ, {"FTAAS_MANIFEST_HMAC_KEY": "different-hmac-key"}):
+            alt_res = export_to_edge_onnx(job_id=self.job_id, output_dir=out_dir, quantize=False, mock_for_test=True)
+        self.assertNotEqual(alt_res["manifest"]["manifestSignature"], expected_sig)
+
+        # Cross-language canonical HMAC parity vectors (pinned identically in EdgeExportTests.cs)
+        parity_key = b"kty-manifest-parity-test-key"
+        self.assertEqual(
+            compute_manifest_signature(
+                "parity-job-001",
+                "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                2,
+                True,
+                0,
+                hmac_key=parity_key,
+            ),
+            "36512fb13a6bdda609cdff491a0e41a917e64a7f8f2e79d7e978fd50971247c2",
+        )
+        self.assertEqual(
+            compute_manifest_signature(
+                "parity-job-002",
+                "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210",
+                2,
+                False,
+                2,
+                hmac_key=parity_key,
+            ),
+            "a78f66a45b99fccdac323482bea5d768fe176bed51b89ec75154697deae462ef",
+        )
 
         orig_connect = socket.socket.connect
         orig_connect_ex = socket.socket.connect_ex
         orig_create_conn = socket.create_connection
         orig_getaddrinfo = socket.getaddrinfo
+        orig_gethostbyname = socket.gethostbyname
+        orig_gethostbyname_ex = socket.gethostbyname_ex
+        orig_getnameinfo = socket.getnameinfo
         orig_sendto = socket.socket.sendto
+        orig_send = socket.socket.send
+        orig_sendall = socket.socket.sendall
         orig_urlopen = urllib.request.urlopen
+        orig_popen = _subprocess.Popen
         orig_hf_offline = os.environ.get("HF_HUB_OFFLINE")
         orig_tf_offline = os.environ.get("TRANSFORMERS_OFFLINE")
 
@@ -153,11 +202,85 @@ class TestOnnxExporter(unittest.TestCase):
         self.assertFalse((blocked_out / "edge_model_manifest.json").exists())
         self.assertIs(urllib.request.urlopen, orig_urlopen)
 
+        # Additional DNS, UDP send/sendall, and subprocess.Popen negative controls
+        def _ghbn_attempt(*_a, **_kw):
+            socket.gethostbyname("huggingface.co")
+
+        def _ghbn_ex_attempt(*_a, **_kw):
+            socket.gethostbyname_ex("huggingface.co")
+
+        def _gni_attempt(*_a, **_kw):
+            socket.getnameinfo(("93.184.216.34", 443), 0)
+
+        def _udp_send_attempt(*_a, **_kw):
+            udp_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            try:
+                udp_sock.send(b"leak")
+            finally:
+                udp_sock.close()
+
+        def _udp_sendall_attempt(*_a, **_kw):
+            udp_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            try:
+                udp_sock.sendall(b"leak")
+            finally:
+                udp_sock.close()
+
+        def _popen_attempt(*_a, **_kw):
+            _subprocess.Popen(["echo", "hi"])
+
+        for _fn in (_ghbn_attempt, _ghbn_ex_attempt, _gni_attempt, _udp_send_attempt, _udp_sendall_attempt, _popen_attempt):
+            with mock.patch("exporter.compute_file_sha256", side_effect=_fn):
+                with self.assertRaisesRegex(RuntimeError, "Zero-egress violation"):
+                    export_to_edge_onnx(job_id=self.job_id, output_dir=blocked_out, quantize=False, mock_for_test=True)
+            self.assertFalse((blocked_out / "edge_model_manifest.json").exists())
+
+        self.assertIs(socket.gethostbyname, orig_gethostbyname)
+        self.assertIs(socket.gethostbyname_ex, orig_gethostbyname_ex)
+        self.assertIs(socket.getnameinfo, orig_getnameinfo)
+        self.assertIs(socket.socket.send, orig_send)
+        self.assertIs(socket.socket.sendall, orig_sendall)
+        self.assertIs(_subprocess.Popen, orig_popen)
+
+        # Swallowed RuntimeError path: if a library catches the guard error and continues,
+        # the manifest MUST record zeroEgressInvariant=False, blockedAttempts>=1, and a valid signature.
+        swallowed_out = self.data_root / "swallowed_egress_out"
+
+        def _swallowed_egress_attempt(path):
+            try:
+                socket.create_connection(("huggingface.co", 443), timeout=1)
+            except RuntimeError:
+                pass
+            return compute_file_sha256(path)
+
+        with mock.patch.dict(os.environ, {"FTAAS_MANIFEST_HMAC_KEY": test_key}):
+            with mock.patch("exporter.compute_file_sha256", side_effect=_swallowed_egress_attempt):
+                swallowed_res = export_to_edge_onnx(
+                    job_id=self.job_id,
+                    output_dir=swallowed_out,
+                    quantize=False,
+                    mock_for_test=True,
+                )
+        swallowed_manifest = swallowed_res["manifest"]
+        self.assertFalse(swallowed_manifest["zeroEgressInvariant"])
+        self.assertGreaterEqual(swallowed_manifest["zeroEgressGuard"]["blockedAttempts"], 1)
+        expected_swallowed_sig = compute_manifest_signature(
+            self.job_id,
+            swallowed_manifest["onnxSha256"],
+            2,
+            False,
+            swallowed_manifest["zeroEgressGuard"]["blockedAttempts"],
+            hmac_key=test_key.encode("utf-8"),
+        )
+        self.assertEqual(swallowed_manifest["manifestSignature"], expected_swallowed_sig)
+
         # Concurrency check: sibling worker thread loopback I/O and env vars are NOT affected by exporter guard
         import threading
         srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         srv.bind(("127.0.0.1", 0))
         srv.listen(1)
+        srv.settimeout(3.0)
+        srv.settimeout(3)  # fail instead of hanging forever if the peer thread never connects
         port = srv.getsockname()[1]
         thread_result = {"ok": False, "err": None, "hf_offline": "UNSET"}
 
@@ -254,6 +377,52 @@ class TestOnnxExporter(unittest.TestCase):
                 ("peft", True),
             ],
         )
+
+    def test_swallowed_egress_violation_yields_unverified_signed_manifest(self):
+        """A library that catches the guard's RuntimeError and carries on (as huggingface_hub does
+        when falling back to its cache) must NOT produce a verified manifest. The export completes,
+        but zeroEgressInvariant is False, blockedAttempts > 0, and the signature covers those values."""
+        import hmac as _hmac
+        import hashlib as _hashlib
+
+        attempts = []
+
+        def _swallowing_egress_attempt(path):
+            try:
+                socket.create_connection(("huggingface.co", 443), timeout=1)
+            except Exception as exc:  # simulates a library's try/except fallback
+                attempts.append(str(exc))
+            return compute_file_sha256(path)
+
+        out_dir = self.data_root / "swallowed_egress_out"
+        test_key = "swallowed-violation-test-key"
+        with mock.patch.dict(os.environ, {"FTAAS_MANIFEST_HMAC_KEY": test_key}), \
+                mock.patch("exporter.compute_file_sha256", side_effect=_swallowing_egress_attempt):
+            res = export_to_edge_onnx(job_id=self.job_id, output_dir=out_dir, quantize=False, mock_for_test=True)
+
+        # The violation really was attempted and really was blocked (not silently allowed)
+        self.assertTrue(attempts, "egress attempt was never made; test would be vacuous")
+        self.assertTrue(all("Zero-egress violation" in a for a in attempts))
+
+        manifest = res["manifest"]
+        blocked = manifest["zeroEgressGuard"]["blockedAttempts"]
+        self.assertEqual(blocked, len(attempts))
+        self.assertGreaterEqual(blocked, 1)
+        self.assertFalse(manifest["zeroEgressInvariant"])
+
+        # The persisted manifest tells the same story
+        on_disk = json.loads((out_dir / "edge_model_manifest.json").read_text(encoding="utf-8"))
+        self.assertFalse(on_disk["zeroEgressInvariant"])
+        self.assertEqual(on_disk["zeroEgressGuard"]["blockedAttempts"], blocked)
+
+        # The signature is valid for the UNVERIFIED state, so the API rejects it on the
+        # invariant itself, not on a bad signature.
+        expected_sig = _hmac.new(
+            test_key.encode("utf-8"),
+            f"v2|{self.job_id}|{manifest['onnxSha256']}|2|false|{blocked}".encode("utf-8"),
+            _hashlib.sha256,
+        ).hexdigest()
+        self.assertEqual(manifest["manifestSignature"], expected_sig)
 
     def test_invalid_job_id_raises_value_error(self):
         with self.assertRaises(ValueError):

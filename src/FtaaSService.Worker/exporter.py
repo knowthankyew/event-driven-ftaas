@@ -1,5 +1,6 @@
 import os
 import re
+import hmac
 import json
 import time
 import shutil
@@ -7,6 +8,7 @@ import socket
 import hashlib
 import logging
 import threading
+import subprocess
 import urllib.request
 from pathlib import Path
 from datetime import datetime, timezone
@@ -26,8 +28,14 @@ _ORIG_SOCKET_CONNECT = None
 _ORIG_SOCKET_CONNECT_EX = None
 _ORIG_CREATE_CONNECTION = None
 _ORIG_GETADDRINFO = None
+_ORIG_GETHOSTBYNAME = None
+_ORIG_GETHOSTBYNAME_EX = None
+_ORIG_GETNAMEINFO = None
 _ORIG_SOCKET_SENDTO = None
+_ORIG_SOCKET_SEND = None
+_ORIG_SOCKET_SENDALL = None
 _ORIG_URLOPEN = None
+_ORIG_SUBPROCESS_POPEN = None
 
 
 def _current_thread_guards() -> list:
@@ -38,82 +46,94 @@ def _current_thread_guards() -> list:
     return guards
 
 
-def _guarded_socket_connect(self, *args, **kwargs):
+def _record_block_and_raise(label: str) -> None:
     guards = getattr(_GUARD_LOCAL, "guards", None)
     if guards:
         guards[-1].blocked_attempts += 1
         raise RuntimeError(
-            "Zero-egress violation: outbound network connection attempted during offline edge ONNX export"
+            f"Zero-egress violation: {label} attempted during offline edge ONNX export"
         )
+
+
+def _guarded_socket_connect(self, *args, **kwargs):
+    _record_block_and_raise("outbound network connection")
     return _ORIG_SOCKET_CONNECT(self, *args, **kwargs)
 
 
 def _guarded_socket_connect_ex(self, *args, **kwargs):
-    guards = getattr(_GUARD_LOCAL, "guards", None)
-    if guards:
-        guards[-1].blocked_attempts += 1
-        raise RuntimeError(
-            "Zero-egress violation: outbound network connection attempted during offline edge ONNX export"
-        )
+    _record_block_and_raise("outbound network connection")
     return _ORIG_SOCKET_CONNECT_EX(self, *args, **kwargs)
 
 
 def _guarded_create_connection(*args, **kwargs):
-    guards = getattr(_GUARD_LOCAL, "guards", None)
-    if guards:
-        guards[-1].blocked_attempts += 1
-        raise RuntimeError(
-            "Zero-egress violation: outbound network connection attempted during offline edge ONNX export"
-        )
+    _record_block_and_raise("outbound network connection")
     return _ORIG_CREATE_CONNECTION(*args, **kwargs)
 
 
 def _guarded_getaddrinfo(*args, **kwargs):
-    guards = getattr(_GUARD_LOCAL, "guards", None)
-    if guards:
-        guards[-1].blocked_attempts += 1
-        raise RuntimeError(
-            "Zero-egress violation: outbound DNS resolution attempted during offline edge ONNX export"
-        )
+    _record_block_and_raise("outbound DNS resolution (getaddrinfo)")
     return _ORIG_GETADDRINFO(*args, **kwargs)
 
 
+def _guarded_gethostbyname(*args, **kwargs):
+    _record_block_and_raise("outbound DNS resolution (gethostbyname)")
+    return _ORIG_GETHOSTBYNAME(*args, **kwargs)
+
+
+def _guarded_gethostbyname_ex(*args, **kwargs):
+    _record_block_and_raise("outbound DNS resolution (gethostbyname_ex)")
+    return _ORIG_GETHOSTBYNAME_EX(*args, **kwargs)
+
+
+def _guarded_getnameinfo(*args, **kwargs):
+    _record_block_and_raise("outbound DNS resolution (getnameinfo)")
+    return _ORIG_GETNAMEINFO(*args, **kwargs)
+
+
 def _guarded_socket_sendto(self, *args, **kwargs):
-    guards = getattr(_GUARD_LOCAL, "guards", None)
-    if guards:
-        guards[-1].blocked_attempts += 1
-        raise RuntimeError(
-            "Zero-egress violation: outbound UDP sendto attempted during offline edge ONNX export"
-        )
+    _record_block_and_raise("outbound UDP sendto")
     return _ORIG_SOCKET_SENDTO(self, *args, **kwargs)
 
 
+def _guarded_socket_send(self, *args, **kwargs):
+    if getattr(self, "family", None) in (socket.AF_INET, socket.AF_INET6):
+        _record_block_and_raise("outbound network send")
+    return _ORIG_SOCKET_SEND(self, *args, **kwargs)
+
+
+def _guarded_socket_sendall(self, *args, **kwargs):
+    if getattr(self, "family", None) in (socket.AF_INET, socket.AF_INET6):
+        _record_block_and_raise("outbound network sendall")
+    return _ORIG_SOCKET_SENDALL(self, *args, **kwargs)
+
+
 def _guarded_urlopen(*args, **kwargs):
-    guards = getattr(_GUARD_LOCAL, "guards", None)
-    if guards:
-        guards[-1].blocked_attempts += 1
-        raise RuntimeError(
-            "Zero-egress violation: outbound network connection attempted during offline edge ONNX export"
-        )
+    _record_block_and_raise("outbound HTTP request (urlopen)")
     return _ORIG_URLOPEN(*args, **kwargs)
 
 
+def _guarded_subprocess_popen(*args, **kwargs):
+    _record_block_and_raise("child subprocess launch (subprocess.Popen)")
+    return _ORIG_SUBPROCESS_POPEN(*args, **kwargs)
+
+
 class _ZeroEgressExportGuard:
-    """Thread-scoped guard blocking outbound Python socket, DNS, UDP, and urllib calls during export.
+    """Thread-scoped guard blocking outbound Python socket, DNS, UDP, urllib, and subprocess calls.
 
     Enforced scope (exporting thread only):
       - socket.socket.connect / socket.socket.connect_ex / socket.create_connection
-      - socket.getaddrinfo (DNS resolution)
-      - socket.socket.sendto (UDP datagrams)
+      - socket.getaddrinfo / gethostbyname / gethostbyname_ex / getnameinfo
+      - socket.socket.sendto / socket.socket.send (AF_INET/6) / socket.socket.sendall (AF_INET/6)
       - urllib.request.urlopen
+      - subprocess.Popen
       - local_files_only=True passed explicitly to HuggingFace / PEFT loaders
 
     Does NOT mutate process-wide os.environ (e.g. HF_HUB_OFFLINE) so concurrent worker threads
     running other jobs in the same process are unaffected.
 
     Out of scope:
-      - Child subprocesses (e.g. curl)
-      - Native C/C++ extensions bypassing Python's socket module
+      - Native C/C++ extensions bypassing Python's socket/subprocess modules
+      - Low-level OS process launchers (os.system, os.exec*, os.posix_spawn)
       - Sibling worker threads
     """
 
@@ -122,8 +142,14 @@ class _ZeroEgressExportGuard:
         "socket.connect_ex",
         "socket.create_connection",
         "socket.getaddrinfo",
+        "socket.gethostbyname",
+        "socket.gethostbyname_ex",
+        "socket.getnameinfo",
         "socket.sendto",
+        "socket.send",
+        "socket.sendall",
         "urllib.request.urlopen",
+        "subprocess.Popen",
     )
 
     def __init__(self) -> None:
@@ -137,12 +163,20 @@ class _ZeroEgressExportGuard:
             and socket.socket.connect_ex is _guarded_socket_connect_ex
             and socket.create_connection is _guarded_create_connection
             and socket.getaddrinfo is _guarded_getaddrinfo
+            and socket.gethostbyname is _guarded_gethostbyname
+            and socket.gethostbyname_ex is _guarded_gethostbyname_ex
+            and socket.getnameinfo is _guarded_getnameinfo
             and socket.socket.sendto is _guarded_socket_sendto
+            and socket.socket.send is _guarded_socket_send
+            and socket.socket.sendall is _guarded_socket_sendall
             and urllib.request.urlopen is _guarded_urlopen
+            and subprocess.Popen is _guarded_subprocess_popen
         )
 
     def __enter__(self) -> "_ZeroEgressExportGuard":
-        global _ACTIVE_GUARD_COUNT, _ORIG_SOCKET_CONNECT, _ORIG_SOCKET_CONNECT_EX, _ORIG_CREATE_CONNECTION, _ORIG_GETADDRINFO, _ORIG_SOCKET_SENDTO, _ORIG_URLOPEN
+        global _ACTIVE_GUARD_COUNT, _ORIG_SOCKET_CONNECT, _ORIG_SOCKET_CONNECT_EX, _ORIG_CREATE_CONNECTION
+        global _ORIG_GETADDRINFO, _ORIG_GETHOSTBYNAME, _ORIG_GETHOSTBYNAME_EX, _ORIG_GETNAMEINFO
+        global _ORIG_SOCKET_SENDTO, _ORIG_SOCKET_SEND, _ORIG_SOCKET_SENDALL, _ORIG_URLOPEN, _ORIG_SUBPROCESS_POPEN
         _current_thread_guards().append(self)
         with _GUARD_LOCK:
             if _ACTIVE_GUARD_COUNT == 0:
@@ -150,20 +184,34 @@ class _ZeroEgressExportGuard:
                 _ORIG_SOCKET_CONNECT_EX = socket.socket.connect_ex
                 _ORIG_CREATE_CONNECTION = socket.create_connection
                 _ORIG_GETADDRINFO = socket.getaddrinfo
+                _ORIG_GETHOSTBYNAME = socket.gethostbyname
+                _ORIG_GETHOSTBYNAME_EX = socket.gethostbyname_ex
+                _ORIG_GETNAMEINFO = socket.getnameinfo
                 _ORIG_SOCKET_SENDTO = socket.socket.sendto
+                _ORIG_SOCKET_SEND = socket.socket.send
+                _ORIG_SOCKET_SENDALL = socket.socket.sendall
                 _ORIG_URLOPEN = urllib.request.urlopen
+                _ORIG_SUBPROCESS_POPEN = subprocess.Popen
 
                 socket.socket.connect = _guarded_socket_connect  # type: ignore[method-assign]
                 socket.socket.connect_ex = _guarded_socket_connect_ex  # type: ignore[method-assign]
                 socket.create_connection = _guarded_create_connection  # type: ignore[assignment]
                 socket.getaddrinfo = _guarded_getaddrinfo  # type: ignore[assignment]
+                socket.gethostbyname = _guarded_gethostbyname  # type: ignore[assignment]
+                socket.gethostbyname_ex = _guarded_gethostbyname_ex  # type: ignore[assignment]
+                socket.getnameinfo = _guarded_getnameinfo  # type: ignore[assignment]
                 socket.socket.sendto = _guarded_socket_sendto  # type: ignore[method-assign]
+                socket.socket.send = _guarded_socket_send  # type: ignore[method-assign]
+                socket.socket.sendall = _guarded_socket_sendall  # type: ignore[method-assign]
                 urllib.request.urlopen = _guarded_urlopen  # type: ignore[assignment]
+                subprocess.Popen = _guarded_subprocess_popen  # type: ignore[misc,assignment]
             _ACTIVE_GUARD_COUNT += 1
         return self
 
     def __exit__(self, exc_type, exc_val, exc_tb) -> None:
-        global _ACTIVE_GUARD_COUNT, _ORIG_SOCKET_CONNECT, _ORIG_SOCKET_CONNECT_EX, _ORIG_CREATE_CONNECTION, _ORIG_GETADDRINFO, _ORIG_SOCKET_SENDTO, _ORIG_URLOPEN
+        global _ACTIVE_GUARD_COUNT, _ORIG_SOCKET_CONNECT, _ORIG_SOCKET_CONNECT_EX, _ORIG_CREATE_CONNECTION
+        global _ORIG_GETADDRINFO, _ORIG_GETHOSTBYNAME, _ORIG_GETHOSTBYNAME_EX, _ORIG_GETNAMEINFO
+        global _ORIG_SOCKET_SENDTO, _ORIG_SOCKET_SEND, _ORIG_SOCKET_SENDALL, _ORIG_URLOPEN, _ORIG_SUBPROCESS_POPEN
         was_enforcing = self.is_actively_enforcing()
         guards = _current_thread_guards()
         if guards and guards[-1] is self:
@@ -186,18 +234,70 @@ class _ZeroEgressExportGuard:
                 if _ORIG_GETADDRINFO is not None:
                     socket.getaddrinfo = _ORIG_GETADDRINFO  # type: ignore[assignment]
                     _ORIG_GETADDRINFO = None
+                if _ORIG_GETHOSTBYNAME is not None:
+                    socket.gethostbyname = _ORIG_GETHOSTBYNAME  # type: ignore[assignment]
+                    _ORIG_GETHOSTBYNAME = None
+                if _ORIG_GETHOSTBYNAME_EX is not None:
+                    socket.gethostbyname_ex = _ORIG_GETHOSTBYNAME_EX  # type: ignore[assignment]
+                    _ORIG_GETHOSTBYNAME_EX = None
+                if _ORIG_GETNAMEINFO is not None:
+                    socket.getnameinfo = _ORIG_GETNAMEINFO  # type: ignore[assignment]
+                    _ORIG_GETNAMEINFO = None
                 if _ORIG_SOCKET_SENDTO is not None:
                     socket.socket.sendto = _ORIG_SOCKET_SENDTO  # type: ignore[method-assign]
                     _ORIG_SOCKET_SENDTO = None
+                if _ORIG_SOCKET_SEND is not None:
+                    socket.socket.send = _ORIG_SOCKET_SEND  # type: ignore[method-assign]
+                    _ORIG_SOCKET_SEND = None
+                if _ORIG_SOCKET_SENDALL is not None:
+                    socket.socket.sendall = _ORIG_SOCKET_SENDALL  # type: ignore[method-assign]
+                    _ORIG_SOCKET_SENDALL = None
                 if _ORIG_URLOPEN is not None:
                     urllib.request.urlopen = _ORIG_URLOPEN  # type: ignore[assignment]
                     _ORIG_URLOPEN = None
+                if _ORIG_SUBPROCESS_POPEN is not None:
+                    subprocess.Popen = _ORIG_SUBPROCESS_POPEN  # type: ignore[misc,assignment]
+                    _ORIG_SUBPROCESS_POPEN = None
 
         self.verified = (
             exc_type is None
             and was_enforcing
             and self.blocked_attempts == 0
         )
+
+_EPHEMERAL_MANIFEST_HMAC_KEY = os.urandom(32)
+
+
+def _resolve_manifest_hmac_key(hmac_key: Optional[bytes] = None) -> bytes:
+    if hmac_key:
+        return hmac_key
+    configured = os.environ.get("FTAAS_MANIFEST_HMAC_KEY", "").strip()
+    if configured:
+        return configured.encode("utf-8")
+    return _EPHEMERAL_MANIFEST_HMAC_KEY
+
+
+def compute_manifest_signature(
+    job_id: str,
+    onnx_sha256: str,
+    schema_version: int,
+    zero_egress: bool,
+    blocked_attempts: int,
+    hmac_key: Optional[bytes] = None,
+) -> str:
+    """Compute HMAC-SHA256 over the canonical manifest string.
+
+    Trust boundary: both the API and the worker hold FTAAS_MANIFEST_HMAC_KEY. This signature
+    defends against on-disk tampering, corruption, and legacy pre-fix manifests, NOT against
+    a compromised or lying exporter process that possesses the shared key.
+    """
+    key_bytes = _resolve_manifest_hmac_key(hmac_key)
+    canonical = (
+        f"v2|{job_id}|{onnx_sha256}|{schema_version}|"
+        f"{'true' if zero_egress else 'false'}|{blocked_attempts}"
+    )
+    return hmac.new(key_bytes, canonical.encode("utf-8"), hashlib.sha256).hexdigest()
+
 
 def compute_file_sha256(filepath: Path) -> str:
     """Computes SHA-256 hash of a given file."""
@@ -438,9 +538,17 @@ def _export_to_edge_onnx_impl(
         and egress_guard.blocked_attempts == 0
     )
 
-    # 6. Generate Edge Model Manifest
+    # 6. Generate Edge Model Manifest (HMAC-SHA256 signed over canonical zero-egress fields)
+    schema_version = 2
+    manifest_signature = compute_manifest_signature(
+        job_id=job_id,
+        onnx_sha256=onnx_sha256,
+        schema_version=schema_version,
+        zero_egress=zero_egress_verified,
+        blocked_attempts=egress_guard.blocked_attempts,
+    )
     manifest = {
-        "manifestSchemaVersion": 2,
+        "manifestSchemaVersion": schema_version,
         "jobId": job_id,
         "modelName": f"ftaas-edge-{job_id[:8]}",
         "baseModel": base_model_name,
@@ -462,6 +570,7 @@ def _export_to_edge_onnx_impl(
             "blockedAttempts": egress_guard.blocked_attempts,
             "localFilesOnlyEnforced": True,
         },
+        "manifestSignature": manifest_signature,
     }
 
     manifest_file = edge_output_dir / "edge_model_manifest.json"

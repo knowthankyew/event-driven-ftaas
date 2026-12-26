@@ -43,6 +43,7 @@ builder.Services.AddCors(options =>
 });
 
 var app = builder.Build();
+JobEndpoints.ValidateManifestHmacConfiguration(app.Configuration, app.Environment);
 
 app.UseCors();
 app.UseExceptionHandler();

@@ -1,4 +1,6 @@
 using System.Diagnostics;
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using FtaaSService.Api.Domain;
@@ -337,7 +339,54 @@ public static class JobEndpoints
     internal static bool IsValidJobId(string id) =>
         !string.IsNullOrWhiteSpace(id) && Regex.IsMatch(id, "^[a-zA-Z0-9_-]+$");
 
-    internal static bool HasVerifiedZeroEgressManifest(JsonElement manifest)
+    private static readonly string EphemeralManifestHmacKeyHex =
+        Convert.ToHexString(RandomNumberGenerator.GetBytes(32)).ToLowerInvariant();
+
+    internal static void ValidateManifestHmacConfiguration(IConfiguration configuration, IHostEnvironment environment)
+    {
+        var configured = configuration["FTAAS_MANIFEST_HMAC_KEY"]
+            ?? configuration["EdgeExport:ManifestHmacKey"]
+            ?? Environment.GetEnvironmentVariable("FTAAS_MANIFEST_HMAC_KEY");
+        if (!environment.IsDevelopment() && string.IsNullOrWhiteSpace(configured))
+        {
+            throw new InvalidOperationException(
+                "FTAAS_MANIFEST_HMAC_KEY (or EdgeExport:ManifestHmacKey) must be configured outside Development so cached edge manifests remain verifiable across API restarts.");
+        }
+    }
+
+    internal static string ResolveManifestHmacKeyString(IConfiguration? configuration = null)
+    {
+        var configured = configuration?["FTAAS_MANIFEST_HMAC_KEY"]
+            ?? configuration?["EdgeExport:ManifestHmacKey"]
+            ?? Environment.GetEnvironmentVariable("FTAAS_MANIFEST_HMAC_KEY");
+        return string.IsNullOrWhiteSpace(configured) ? EphemeralManifestHmacKeyHex : configured.Trim();
+    }
+
+    internal static byte[] ResolveManifestHmacKey(IConfiguration? configuration = null) =>
+        Encoding.UTF8.GetBytes(ResolveManifestHmacKeyString(configuration));
+
+    internal static string ComputeManifestSignature(
+        string jobId,
+        string onnxSha256,
+        int schemaVersion,
+        bool zeroEgressInvariant,
+        int blockedAttempts,
+        byte[] hmacKey)
+    {
+        var canonical = $"v2|{jobId}|{onnxSha256}|{schemaVersion}|{(zeroEgressInvariant ? "true" : "false")}|{blockedAttempts}";
+        var mac = HMACSHA256.HashData(hmacKey, Encoding.UTF8.GetBytes(canonical));
+        return Convert.ToHexString(mac).ToLowerInvariant();
+    }
+
+    internal static bool HasVerifiedZeroEgressManifest(JsonElement manifest, IConfiguration? configuration = null) =>
+        HasVerifiedZeroEgressManifest(manifest, ResolveManifestHmacKey(configuration));
+
+    /// <summary>
+    /// Verifies schema v2 zero-egress fields and the shared-key HMAC-SHA256 manifest signature.
+    /// Trust boundary: both the API and the worker hold FTAAS_MANIFEST_HMAC_KEY, so this defends
+    /// against on-disk tampering, corruption, and legacy pre-fix manifests, not a lying exporter.
+    /// </summary>
+    internal static bool HasVerifiedZeroEgressManifest(JsonElement manifest, byte[] hmacKey)
     {
         if (manifest.ValueKind != JsonValueKind.Object)
         {
@@ -365,7 +414,48 @@ public static class JobEndpoints
         {
             return false;
         }
-        return true;
+        if (!manifest.TryGetProperty("jobId", out var jobIdProp)
+            || jobIdProp.ValueKind != JsonValueKind.String
+            || string.IsNullOrWhiteSpace(jobIdProp.GetString()))
+        {
+            return false;
+        }
+        if (!manifest.TryGetProperty("onnxSha256", out var shaProp)
+            || shaProp.ValueKind != JsonValueKind.String
+            || string.IsNullOrWhiteSpace(shaProp.GetString()))
+        {
+            return false;
+        }
+        if (!manifest.TryGetProperty("manifestSignature", out var sigProp)
+            || sigProp.ValueKind != JsonValueKind.String)
+        {
+            return false;
+        }
+        var providedHex = sigProp.GetString();
+        if (string.IsNullOrWhiteSpace(providedHex) || providedHex.Length != 64)
+        {
+            return false;
+        }
+
+        byte[] providedBytes;
+        try
+        {
+            providedBytes = Convert.FromHexString(providedHex);
+        }
+        catch (FormatException)
+        {
+            return false;
+        }
+
+        var expectedHex = ComputeManifestSignature(
+            jobIdProp.GetString()!,
+            shaProp.GetString()!,
+            schemaVersion,
+            zeroEgressInvariant: true,
+            blockedAttempts: blockedAttempts,
+            hmacKey: hmacKey);
+        var expectedBytes = Convert.FromHexString(expectedHex);
+        return CryptographicOperations.FixedTimeEquals(providedBytes, expectedBytes);
     }
 
     internal static async Task<IResult> GetEdgeExportStatusAsync(
@@ -400,12 +490,12 @@ public static class JobEndpoints
 
         var json = await File.ReadAllTextAsync(manifestPath, cancellationToken);
         var manifest = JsonSerializer.Deserialize<JsonElement>(json);
-        if (!HasVerifiedZeroEgressManifest(manifest))
+        if (!HasVerifiedZeroEgressManifest(manifest, configuration))
         {
             return Results.Problem(
-                statusCode: StatusCodes.Status500InternalServerError,
-                title: "Edge Zero-Egress Invariant Violation",
-                detail: $"Edge manifest for job '{id}' failed zeroEgressInvariant verification."
+                statusCode: StatusCodes.Status409Conflict,
+                title: "Edge Manifest Re-Export Required",
+                detail: $"Edge manifest for job '{id}' failed zero-egress verification (missing/invalid signature or legacy schema); re-export required."
             );
         }
 
@@ -462,12 +552,12 @@ public static class JobEndpoints
             {
                 var existingContent = await File.ReadAllTextAsync(manifestPath, cancellationToken);
                 var existingManifest = JsonSerializer.Deserialize<JsonElement>(existingContent);
-                if (!HasVerifiedZeroEgressManifest(existingManifest))
+                if (!HasVerifiedZeroEgressManifest(existingManifest, configuration))
                 {
                     return Results.Problem(
-                        statusCode: StatusCodes.Status500InternalServerError,
-                        title: "Edge Zero-Egress Invariant Violation",
-                        detail: $"Cached edge manifest for job '{id}' failed zeroEgressInvariant verification."
+                        statusCode: StatusCodes.Status409Conflict,
+                        title: "Edge Manifest Re-Export Required",
+                        detail: $"Cached edge manifest for job '{id}' failed zero-egress verification (missing/invalid signature or legacy schema); re-export required."
                     );
                 }
 
@@ -501,6 +591,14 @@ public static class JobEndpoints
 
             var content = await File.ReadAllTextAsync(manifestPath, cancellationToken);
             var manifest = JsonSerializer.Deserialize<JsonElement>(content);
+            if (!HasVerifiedZeroEgressManifest(manifest, configuration))
+            {
+                return Results.Problem(
+                    statusCode: StatusCodes.Status500InternalServerError,
+                    title: "Edge Zero-Egress Invariant Violation",
+                    detail: $"Generated edge manifest for job '{id}' failed zeroEgressInvariant signature verification."
+                );
+            }
             return Results.Ok(new
             {
                 jobId = id,
@@ -568,6 +666,7 @@ public static class JobEndpoints
                 CreateNoWindow = true
             };
             psi.Environment["DATA_ROOT"] = Path.GetFullPath(dataRoot);
+            psi.Environment["FTAAS_MANIFEST_HMAC_KEY"] = ResolveManifestHmacKeyString(configuration);
 
             using var process = Process.Start(psi);
             if (process is null) return (false, "Could not start Python export process.");

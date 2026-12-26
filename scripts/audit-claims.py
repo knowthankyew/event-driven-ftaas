@@ -349,17 +349,45 @@ def audit_portfolio_brief_parity(errors: list[str], require_brief: bool = False)
             f"Portfolio Brief Drift: KNOWTHANKYEW_PORTFOLIO_MASTER_BRIEF.md documents {doc_net} .NET tests "
             f"for ml, but dotnet test executed {actual_net_passed}"
         )
+    print(f"    (.NET live runner: {actual_net_passed} passed, {actual_net_skipped} skipped, {actual_net_total} total)")
 
-    # 2. Dynamically discover Python unittest inventory (and verify expectedFailure transparency)
-    import unittest
-
-    sys.path.insert(0, str(REPO_ROOT / "tests"))
-    suite = unittest.defaultTestLoader.discover(str(REPO_ROOT / "tests"))
-    actual_py_total = suite.countTestCases()
+    # 2. Dynamically execute Python unittest suite to derive passed/skipped/expected-failure counts
+    py_env = dict(os.environ)
+    py_env["ML_AUDIT_SKIP_BRIEF_TESTS"] = "1"
+    py_proc = subprocess.run(
+        [sys.executable, "-m", "unittest", "discover", "-s", "tests", "-p", "test_*.py"],
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        text=True,
+        env=py_env,
+    )
+    py_out = f"{py_proc.stdout}\n{py_proc.stderr}"
+    m_ran = re.search(r"Ran\s+(\d+)\s+tests?\s+in", py_out)
+    if not m_ran:
+        errors.append(f"Could not parse 'Ran N tests' from Python unittest output:\n{py_out[-600:]}")
+        return
+    actual_py_total = int(m_ran.group(1))
+    m_skip = re.search(r"skipped=(\d+)", py_out)
+    m_xfail = re.search(r"expected failures=(\d+)", py_out)
+    m_fail = re.search(r"failures=(\d+)", py_out)
+    m_err = re.search(r"errors=(\d+)", py_out)
+    py_skipped = int(m_skip.group(1)) if m_skip else 0
+    py_xfail = int(m_xfail.group(1)) if m_xfail else 0
+    py_failures = int(m_fail.group(1)) if m_fail else 0
+    py_errors = int(m_err.group(1)) if m_err else 0
+    py_passed = actual_py_total - py_skipped - py_xfail - py_failures - py_errors
+    print(
+        f"    (Python live runner: {py_passed} passed, {py_skipped} skipped, "
+        f"{py_xfail} xfail, {py_failures} failed, {py_errors} errors, {actual_py_total} total)"
+    )
     if doc_py != actual_py_total:
         errors.append(
             f"Portfolio Brief Drift: KNOWTHANKYEW_PORTFOLIO_MASTER_BRIEF.md documents {doc_py} Py Tests "
-            f"for ml, but unittest discovery found {actual_py_total}"
+            f"for ml, but unittest runner executed {actual_py_total}"
+        )
+    if py_proc.returncode != 0:
+        errors.append(
+            f"Python unittest suite failed during brief parity audit (exit {py_proc.returncode}):\n{py_out[-800:]}"
         )
 
 
