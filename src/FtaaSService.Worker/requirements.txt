@@ -1,6 +1,6 @@
 # Core ML Frameworks
 torch>=2.15.0
-transformers>=5.27.0,<5.28
+transformers>=5.27.1,<5.28
 peft>=0.22.0
 accelerate>=1.16.0
 datasets>=5.2.0
@@ -15,10 +15,10 @@ scipy<1.19.0
 mlflow>=3.18.1
 
 # Messaging & Serving Utilities
-pika>=1.5.1
+pika>=1.5.2
 pydantic>=2.14.4
-fastapi>=0.166.0
-uvicorn>=0.56.0
+fastapi>=0.168.1
+uvicorn>=0.58.0
 
 # Observability & Telemetry
 opentelemetry-api>=1.46.1
