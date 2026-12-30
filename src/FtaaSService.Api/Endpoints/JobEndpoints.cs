@@ -378,63 +378,101 @@ public static class JobEndpoints
         return Convert.ToHexString(mac).ToLowerInvariant();
     }
 
+    internal enum EdgeManifestVerificationStatus
+    {
+        Verified,
+        LegacyOrUnsigned,
+        ZeroEgressViolation,
+        SignatureTampered
+    }
+
     internal static bool HasVerifiedZeroEgressManifest(JsonElement manifest, IConfiguration? configuration = null) =>
-        HasVerifiedZeroEgressManifest(manifest, ResolveManifestHmacKey(configuration));
+        VerifyEdgeManifest(manifest, configuration) == EdgeManifestVerificationStatus.Verified;
+
+    internal static bool HasVerifiedZeroEgressManifest(JsonElement manifest, byte[] hmacKey) =>
+        VerifyEdgeManifest(manifest, hmacKey) == EdgeManifestVerificationStatus.Verified;
+
+    internal static EdgeManifestVerificationStatus VerifyEdgeManifest(JsonElement manifest, IConfiguration? configuration = null) =>
+        VerifyEdgeManifest(manifest, ResolveManifestHmacKey(configuration));
 
     /// <summary>
     /// Verifies schema v2 zero-egress fields and the shared-key HMAC-SHA256 manifest signature.
+    /// Distinguishes legacy/unsigned manifests (eligible for 409 re-export) from explicit
+    /// zero-egress violations and signature tampering/forgery (500 + warning log).
     /// Trust boundary: both the API and the worker hold FTAAS_MANIFEST_HMAC_KEY, so this defends
     /// against on-disk tampering, corruption, and legacy pre-fix manifests, not a lying exporter.
     /// </summary>
-    internal static bool HasVerifiedZeroEgressManifest(JsonElement manifest, byte[] hmacKey)
+    internal static EdgeManifestVerificationStatus VerifyEdgeManifest(JsonElement manifest, byte[] hmacKey)
     {
         if (manifest.ValueKind != JsonValueKind.Object)
         {
-            return false;
+            return EdgeManifestVerificationStatus.SignatureTampered;
         }
-        // Require schema version >= 2 so legacy unversioned manifests with hardcoded true fail closed.
+
+        // Check explicit zero-egress violation flags first so a violated manifest is never
+        // down-classified as a routine legacy/unsigned re-export.
+        if (manifest.TryGetProperty("zeroEgressInvariant", out var zeEarlyProp)
+            && zeEarlyProp.ValueKind == JsonValueKind.False)
+        {
+            return EdgeManifestVerificationStatus.ZeroEgressViolation;
+        }
+
+        int? parsedBlockedAttempts = null;
+        if (manifest.TryGetProperty("zeroEgressGuard", out var guardEarlyProp)
+            && guardEarlyProp.ValueKind == JsonValueKind.Object
+            && guardEarlyProp.TryGetProperty("blockedAttempts", out var blockedEarlyProp)
+            && blockedEarlyProp.ValueKind == JsonValueKind.Number
+            && blockedEarlyProp.TryGetInt32(out var blockedEarlyVal))
+        {
+            parsedBlockedAttempts = blockedEarlyVal;
+            if (blockedEarlyVal != 0)
+            {
+                return EdgeManifestVerificationStatus.ZeroEgressViolation;
+            }
+        }
+
+        // Missing/old schema version or missing/empty signature (with no violation recorded)
+        // indicates a legacy pre-fix or unsigned manifest requiring re-export.
         if (!manifest.TryGetProperty("manifestSchemaVersion", out var versionProp)
             || versionProp.ValueKind != JsonValueKind.Number
             || !versionProp.TryGetInt32(out var schemaVersion)
             || schemaVersion < 2)
         {
-            return false;
+            return EdgeManifestVerificationStatus.LegacyOrUnsigned;
         }
+        if (!manifest.TryGetProperty("manifestSignature", out var sigProp)
+            || sigProp.ValueKind != JsonValueKind.String
+            || string.IsNullOrWhiteSpace(sigProp.GetString()))
+        {
+            return EdgeManifestVerificationStatus.LegacyOrUnsigned;
+        }
+
         if (!manifest.TryGetProperty("zeroEgressInvariant", out var zeProp)
             || zeProp.ValueKind != JsonValueKind.True)
         {
-            return false;
+            return EdgeManifestVerificationStatus.SignatureTampered;
         }
-        if (!manifest.TryGetProperty("zeroEgressGuard", out var guardProp)
-            || guardProp.ValueKind != JsonValueKind.Object
-            || !guardProp.TryGetProperty("blockedAttempts", out var blockedProp)
-            || blockedProp.ValueKind != JsonValueKind.Number
-            || !blockedProp.TryGetInt32(out var blockedAttempts)
-            || blockedAttempts != 0)
+        if (parsedBlockedAttempts is not 0)
         {
-            return false;
+            return EdgeManifestVerificationStatus.SignatureTampered;
         }
         if (!manifest.TryGetProperty("jobId", out var jobIdProp)
             || jobIdProp.ValueKind != JsonValueKind.String
             || string.IsNullOrWhiteSpace(jobIdProp.GetString()))
         {
-            return false;
+            return EdgeManifestVerificationStatus.SignatureTampered;
         }
         if (!manifest.TryGetProperty("onnxSha256", out var shaProp)
             || shaProp.ValueKind != JsonValueKind.String
             || string.IsNullOrWhiteSpace(shaProp.GetString()))
         {
-            return false;
+            return EdgeManifestVerificationStatus.SignatureTampered;
         }
-        if (!manifest.TryGetProperty("manifestSignature", out var sigProp)
-            || sigProp.ValueKind != JsonValueKind.String)
+
+        var providedHex = sigProp.GetString()!;
+        if (providedHex.Length != 64)
         {
-            return false;
-        }
-        var providedHex = sigProp.GetString();
-        if (string.IsNullOrWhiteSpace(providedHex) || providedHex.Length != 64)
-        {
-            return false;
+            return EdgeManifestVerificationStatus.SignatureTampered;
         }
 
         byte[] providedBytes;
@@ -444,7 +482,7 @@ public static class JobEndpoints
         }
         catch (FormatException)
         {
-            return false;
+            return EdgeManifestVerificationStatus.SignatureTampered;
         }
 
         var expectedHex = ComputeManifestSignature(
@@ -452,17 +490,59 @@ public static class JobEndpoints
             shaProp.GetString()!,
             schemaVersion,
             zeroEgressInvariant: true,
-            blockedAttempts: blockedAttempts,
+            blockedAttempts: 0,
             hmacKey: hmacKey);
         var expectedBytes = Convert.FromHexString(expectedHex);
-        return CryptographicOperations.FixedTimeEquals(providedBytes, expectedBytes);
+        return CryptographicOperations.FixedTimeEquals(providedBytes, expectedBytes)
+            ? EdgeManifestVerificationStatus.Verified
+            : EdgeManifestVerificationStatus.SignatureTampered;
+    }
+
+    internal static IResult BuildManifestRejectionResult(
+        string jobId,
+        EdgeManifestVerificationStatus status,
+        string sourceLabel,
+        ILogger? logger)
+    {
+        switch (status)
+        {
+            case EdgeManifestVerificationStatus.LegacyOrUnsigned:
+                return Results.Problem(
+                    statusCode: StatusCodes.Status409Conflict,
+                    title: "Edge Manifest Re-Export Required",
+                    detail: $"Edge manifest ({sourceLabel}) for job '{jobId}' uses a legacy schema or is missing a signature; re-export required."
+                );
+
+            case EdgeManifestVerificationStatus.ZeroEgressViolation:
+                logger?.LogWarning(
+                    "Zero-egress invariant violation detected in {Source} edge manifest for job {JobId}",
+                    sourceLabel,
+                    jobId);
+                return Results.Problem(
+                    statusCode: StatusCodes.Status500InternalServerError,
+                    title: "Edge Zero-Egress Invariant Violation",
+                    detail: $"Edge manifest ({sourceLabel}) for job '{jobId}' recorded a zero-egress invariant violation."
+                );
+
+            default:
+                logger?.LogWarning(
+                    "Edge manifest signature verification failed (possible tampering or forgery) for {Source} manifest on job {JobId}",
+                    sourceLabel,
+                    jobId);
+                return Results.Problem(
+                    statusCode: StatusCodes.Status500InternalServerError,
+                    title: "Edge Manifest Signature Verification Failed",
+                    detail: $"Edge manifest ({sourceLabel}) for job '{jobId}' failed signature or integrity verification."
+                );
+        }
     }
 
     internal static async Task<IResult> GetEdgeExportStatusAsync(
         string id,
         [FromServices] IJobRepository jobRepository,
         [FromServices] IConfiguration configuration,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        [FromServices] ILoggerFactory? loggerFactory = null)
     {
         if (!IsValidJobId(id))
         {
@@ -490,13 +570,11 @@ public static class JobEndpoints
 
         var json = await File.ReadAllTextAsync(manifestPath, cancellationToken);
         var manifest = JsonSerializer.Deserialize<JsonElement>(json);
-        if (!HasVerifiedZeroEgressManifest(manifest, configuration))
+        var verificationStatus = VerifyEdgeManifest(manifest, configuration);
+        if (verificationStatus != EdgeManifestVerificationStatus.Verified)
         {
-            return Results.Problem(
-                statusCode: StatusCodes.Status409Conflict,
-                title: "Edge Manifest Re-Export Required",
-                detail: $"Edge manifest for job '{id}' failed zero-egress verification (missing/invalid signature or legacy schema); re-export required."
-            );
+            var logger = loggerFactory?.CreateLogger("FtaaSService.Api.Endpoints.JobEndpoints");
+            return BuildManifestRejectionResult(id, verificationStatus, "stored", logger);
         }
 
         return Results.Ok(new 
@@ -512,7 +590,8 @@ public static class JobEndpoints
         [FromServices] IJobRepository jobRepository,
         [FromServices] IConfiguration configuration,
         [FromServices] IFtaasTelemetry telemetry,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        [FromServices] ILoggerFactory? loggerFactory = null)
     {
         if (!IsValidJobId(id))
         {
@@ -552,13 +631,11 @@ public static class JobEndpoints
             {
                 var existingContent = await File.ReadAllTextAsync(manifestPath, cancellationToken);
                 var existingManifest = JsonSerializer.Deserialize<JsonElement>(existingContent);
-                if (!HasVerifiedZeroEgressManifest(existingManifest, configuration))
+                var cachedStatus = VerifyEdgeManifest(existingManifest, configuration);
+                if (cachedStatus != EdgeManifestVerificationStatus.Verified)
                 {
-                    return Results.Problem(
-                        statusCode: StatusCodes.Status409Conflict,
-                        title: "Edge Manifest Re-Export Required",
-                        detail: $"Cached edge manifest for job '{id}' failed zero-egress verification (missing/invalid signature or legacy schema); re-export required."
-                    );
+                    var logger = loggerFactory?.CreateLogger("FtaaSService.Api.Endpoints.JobEndpoints");
+                    return BuildManifestRejectionResult(id, cachedStatus, "cached", logger);
                 }
 
                 return Results.Ok(new
@@ -591,13 +668,22 @@ public static class JobEndpoints
 
             var content = await File.ReadAllTextAsync(manifestPath, cancellationToken);
             var manifest = JsonSerializer.Deserialize<JsonElement>(content);
-            if (!HasVerifiedZeroEgressManifest(manifest, configuration))
+            var generatedStatus = VerifyEdgeManifest(manifest, configuration);
+            if (generatedStatus != EdgeManifestVerificationStatus.Verified)
             {
-                return Results.Problem(
-                    statusCode: StatusCodes.Status500InternalServerError,
-                    title: "Edge Zero-Egress Invariant Violation",
-                    detail: $"Generated edge manifest for job '{id}' failed zeroEgressInvariant signature verification."
-                );
+                var logger = loggerFactory?.CreateLogger("FtaaSService.Api.Endpoints.JobEndpoints");
+                if (generatedStatus == EdgeManifestVerificationStatus.LegacyOrUnsigned)
+                {
+                    logger?.LogWarning(
+                        "Freshly generated edge manifest for job {JobId} lacked schema v2 or HMAC signature",
+                        id);
+                    return Results.Problem(
+                        statusCode: StatusCodes.Status500InternalServerError,
+                        title: "Edge Manifest Signature Verification Failed",
+                        detail: $"Generated edge manifest for job '{id}' lacked schema v2 or HMAC signature."
+                    );
+                }
+                return BuildManifestRejectionResult(id, generatedStatus, "generated", logger);
             }
             return Results.Ok(new
             {

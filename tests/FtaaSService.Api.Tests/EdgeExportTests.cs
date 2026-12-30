@@ -8,12 +8,29 @@ using Microsoft.AspNetCore.Http.HttpResults;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.FileProviders;
 using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 
 namespace FtaaSService.Api.Tests;
 
 public class EdgeExportTests : IDisposable
 {
+    private sealed class RecordingLoggerFactory : ILoggerFactory
+    {
+        public List<(LogLevel Level, string Message)> Entries { get; } = new();
+        public void AddProvider(ILoggerProvider provider) { }
+        public ILogger CreateLogger(string categoryName) => new RecordingLogger(Entries);
+        public void Dispose() { }
+
+        private sealed class RecordingLogger(List<(LogLevel Level, string Message)> entries) : ILogger
+        {
+            public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+            public bool IsEnabled(LogLevel logLevel) => true;
+            public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
+                => entries.Add((logLevel, formatter(state, exception)));
+        }
+    }
+
     private sealed class StubHostEnvironment(string environmentName) : IHostEnvironment
     {
         public string EnvironmentName { get; set; } = environmentName;
@@ -167,8 +184,9 @@ public class EdgeExportTests : IDisposable
         Assert.Equal("model.onnx", returnedManifest.GetProperty("onnxFileName").GetString());
         Assert.True(returnedManifest.GetProperty("zeroEgressInvariant").GetBoolean());
 
-        // Negative control: tampered manifest with zeroEgressInvariant=false must fail closed with 409 re-export required
-        var tamperedJson = JsonSerializer.Serialize(new
+        // Negative control: signed-but-violated manifest (zeroEgressInvariant=false) MUST return 500 + Warning log
+        var violatedLogFactory = new RecordingLoggerFactory();
+        var violatedJson = JsonSerializer.Serialize(new
         {
             manifestSchemaVersion = 2,
             jobId = job.Id,
@@ -178,17 +196,17 @@ public class EdgeExportTests : IDisposable
             zeroEgressGuard = new { blockedAttempts = 0 },
             manifestSignature = JobEndpoints.ComputeManifestSignature(job.Id, validSha, 2, false, 0, validKeyBytes)
         });
-        await File.WriteAllTextAsync(manifestPath, tamperedJson);
-        var tamperedResult = await JobEndpoints.GetEdgeExportStatusAsync(job.Id, _repository, _configuration, CancellationToken.None);
-        var tamperedStatus = Assert.IsAssignableFrom<IStatusCodeHttpResult>(tamperedResult);
-        Assert.Equal(StatusCodes.Status409Conflict, tamperedStatus.StatusCode);
-        var tamperedValue = Assert.IsAssignableFrom<IValueHttpResult>(tamperedResult);
-        var tamperedPayload = JsonSerializer.SerializeToElement(tamperedValue.Value);
-        Assert.Equal("Edge Manifest Re-Export Required", tamperedPayload.GetProperty("title").GetString());
-        Assert.Contains(job.Id, tamperedPayload.GetProperty("detail").GetString(), StringComparison.Ordinal);
-        Assert.Contains("re-export", tamperedPayload.GetProperty("detail").GetString(), StringComparison.OrdinalIgnoreCase);
+        await File.WriteAllTextAsync(manifestPath, violatedJson);
+        var violatedResult = await JobEndpoints.GetEdgeExportStatusAsync(job.Id, _repository, _configuration, CancellationToken.None, violatedLogFactory);
+        var violatedStatus = Assert.IsAssignableFrom<IStatusCodeHttpResult>(violatedResult);
+        Assert.Equal(StatusCodes.Status500InternalServerError, violatedStatus.StatusCode);
+        var violatedPayload = JsonSerializer.SerializeToElement(Assert.IsAssignableFrom<IValueHttpResult>(violatedResult).Value);
+        Assert.Equal("Edge Zero-Egress Invariant Violation", violatedPayload.GetProperty("title").GetString());
+        Assert.Contains(job.Id, violatedPayload.GetProperty("detail").GetString(), StringComparison.Ordinal);
+        Assert.Contains(violatedLogFactory.Entries, e => e.Level == LogLevel.Warning && e.Message.Contains("violation", StringComparison.OrdinalIgnoreCase));
 
-        // Negative control: validly signed swallowed-egress manifest (zeroEgressInvariant=false, blockedAttempts=1) must return 409
+        // Negative control: validly signed swallowed-egress manifest (zeroEgressInvariant=false, blockedAttempts=1) MUST return 500 + Warning log
+        var swallowedLogFactory = new RecordingLoggerFactory();
         var swallowedJson = JsonSerializer.Serialize(new
         {
             manifestSchemaVersion = 2,
@@ -200,11 +218,14 @@ public class EdgeExportTests : IDisposable
             manifestSignature = JobEndpoints.ComputeManifestSignature(job.Id, validSha, 2, false, 1, validKeyBytes)
         });
         await File.WriteAllTextAsync(manifestPath, swallowedJson);
-        var swallowedStatus = Assert.IsAssignableFrom<IStatusCodeHttpResult>(
-            await JobEndpoints.GetEdgeExportStatusAsync(job.Id, _repository, _configuration, CancellationToken.None));
-        Assert.Equal(StatusCodes.Status409Conflict, swallowedStatus.StatusCode);
+        var swallowedResult = await JobEndpoints.GetEdgeExportStatusAsync(job.Id, _repository, _configuration, CancellationToken.None, swallowedLogFactory);
+        Assert.Equal(StatusCodes.Status500InternalServerError, Assert.IsAssignableFrom<IStatusCodeHttpResult>(swallowedResult).StatusCode);
+        var swallowedPayload = JsonSerializer.SerializeToElement(Assert.IsAssignableFrom<IValueHttpResult>(swallowedResult).Value);
+        Assert.Equal("Edge Zero-Egress Invariant Violation", swallowedPayload.GetProperty("title").GetString());
+        Assert.Contains(swallowedLogFactory.Entries, e => e.Level == LogLevel.Warning);
 
-        // Negative control: legacy unversioned manifest with hardcoded zeroEgressInvariant=true must return 409
+        // Negative control: legacy unversioned manifest with hardcoded zeroEgressInvariant=true returns 409 re-export (no violation warning)
+        var legacyLogFactory = new RecordingLoggerFactory();
         var legacyJson = JsonSerializer.Serialize(new
         {
             jobId = job.Id,
@@ -212,11 +233,15 @@ public class EdgeExportTests : IDisposable
             zeroEgressInvariant = true
         });
         await File.WriteAllTextAsync(manifestPath, legacyJson);
-        var legacyResult = await JobEndpoints.GetEdgeExportStatusAsync(job.Id, _repository, _configuration, CancellationToken.None);
-        var legacyStatus = Assert.IsAssignableFrom<IStatusCodeHttpResult>(legacyResult);
-        Assert.Equal(StatusCodes.Status409Conflict, legacyStatus.StatusCode);
+        var legacyResult = await JobEndpoints.GetEdgeExportStatusAsync(job.Id, _repository, _configuration, CancellationToken.None, legacyLogFactory);
+        Assert.Equal(StatusCodes.Status409Conflict, Assert.IsAssignableFrom<IStatusCodeHttpResult>(legacyResult).StatusCode);
+        var legacyPayload = JsonSerializer.SerializeToElement(Assert.IsAssignableFrom<IValueHttpResult>(legacyResult).Value);
+        Assert.Equal("Edge Manifest Re-Export Required", legacyPayload.GetProperty("title").GetString());
+        Assert.Contains("re-export", legacyPayload.GetProperty("detail").GetString(), StringComparison.OrdinalIgnoreCase);
+        Assert.Empty(legacyLogFactory.Entries.Where(e => e.Level == LogLevel.Warning));
 
-        // Negative control: schema v2 manifest reporting blocked egress attempts must return 409
+        // Negative control: schema v2 manifest reporting blocked egress attempts MUST return 500 + Warning log
+        var blockedLogFactory = new RecordingLoggerFactory();
         var blockedJson = JsonSerializer.Serialize(new
         {
             manifestSchemaVersion = 2,
@@ -228,11 +253,14 @@ public class EdgeExportTests : IDisposable
             manifestSignature = JobEndpoints.ComputeManifestSignature(job.Id, validSha, 2, true, 1, validKeyBytes)
         });
         await File.WriteAllTextAsync(manifestPath, blockedJson);
-        var blockedResult = await JobEndpoints.GetEdgeExportStatusAsync(job.Id, _repository, _configuration, CancellationToken.None);
-        var blockedStatus = Assert.IsAssignableFrom<IStatusCodeHttpResult>(blockedResult);
-        Assert.Equal(StatusCodes.Status409Conflict, blockedStatus.StatusCode);
+        var blockedResult = await JobEndpoints.GetEdgeExportStatusAsync(job.Id, _repository, _configuration, CancellationToken.None, blockedLogFactory);
+        Assert.Equal(StatusCodes.Status500InternalServerError, Assert.IsAssignableFrom<IStatusCodeHttpResult>(blockedResult).StatusCode);
+        var blockedPayload = JsonSerializer.SerializeToElement(Assert.IsAssignableFrom<IValueHttpResult>(blockedResult).Value);
+        Assert.Equal("Edge Zero-Egress Invariant Violation", blockedPayload.GetProperty("title").GetString());
+        Assert.Contains(blockedLogFactory.Entries, e => e.Level == LogLevel.Warning);
 
-        // Negative control: missing manifestSignature must return 409
+        // Negative control: missing manifestSignature (no violation recorded) returns 409 re-export (no violation warning)
+        var unsignedLogFactory = new RecordingLoggerFactory();
         var unsignedJson = JsonSerializer.Serialize(new
         {
             manifestSchemaVersion = 2,
@@ -243,11 +271,14 @@ public class EdgeExportTests : IDisposable
             zeroEgressGuard = new { blockedAttempts = 0 }
         });
         await File.WriteAllTextAsync(manifestPath, unsignedJson);
-        var unsignedStatus = Assert.IsAssignableFrom<IStatusCodeHttpResult>(
-            await JobEndpoints.GetEdgeExportStatusAsync(job.Id, _repository, _configuration, CancellationToken.None));
-        Assert.Equal(StatusCodes.Status409Conflict, unsignedStatus.StatusCode);
+        var unsignedResult = await JobEndpoints.GetEdgeExportStatusAsync(job.Id, _repository, _configuration, CancellationToken.None, unsignedLogFactory);
+        Assert.Equal(StatusCodes.Status409Conflict, Assert.IsAssignableFrom<IStatusCodeHttpResult>(unsignedResult).StatusCode);
+        var unsignedPayload = JsonSerializer.SerializeToElement(Assert.IsAssignableFrom<IValueHttpResult>(unsignedResult).Value);
+        Assert.Equal("Edge Manifest Re-Export Required", unsignedPayload.GetProperty("title").GetString());
+        Assert.Empty(unsignedLogFactory.Entries.Where(e => e.Level == LogLevel.Warning));
 
-        // Negative control: wrong-key forged manifestSignature must return 409
+        // Negative control: wrong-key forged manifestSignature MUST return 500 + Warning log
+        var forgedLogFactory = new RecordingLoggerFactory();
         var wrongKeySig = JobEndpoints.ComputeManifestSignature(
             job.Id, validSha, 2, true, 0, System.Text.Encoding.UTF8.GetBytes("attacker-forged-key"));
         var forgedJson = JsonSerializer.Serialize(new
@@ -261,11 +292,14 @@ public class EdgeExportTests : IDisposable
             manifestSignature = wrongKeySig
         });
         await File.WriteAllTextAsync(manifestPath, forgedJson);
-        var forgedStatus = Assert.IsAssignableFrom<IStatusCodeHttpResult>(
-            await JobEndpoints.GetEdgeExportStatusAsync(job.Id, _repository, _configuration, CancellationToken.None));
-        Assert.Equal(StatusCodes.Status409Conflict, forgedStatus.StatusCode);
+        var forgedResult = await JobEndpoints.GetEdgeExportStatusAsync(job.Id, _repository, _configuration, CancellationToken.None, forgedLogFactory);
+        Assert.Equal(StatusCodes.Status500InternalServerError, Assert.IsAssignableFrom<IStatusCodeHttpResult>(forgedResult).StatusCode);
+        var forgedPayload = JsonSerializer.SerializeToElement(Assert.IsAssignableFrom<IValueHttpResult>(forgedResult).Value);
+        Assert.Equal("Edge Manifest Signature Verification Failed", forgedPayload.GetProperty("title").GetString());
+        Assert.Contains(forgedLogFactory.Entries, e => e.Level == LogLevel.Warning && e.Message.Contains("signature", StringComparison.OrdinalIgnoreCase));
 
-        // Negative control: tampered onnxSha256 after signing must return 409
+        // Negative control: tampered onnxSha256 after signing MUST return 500 + Warning log
+        var tamperedShaLogFactory = new RecordingLoggerFactory();
         var tamperedShaJson = JsonSerializer.Serialize(new
         {
             manifestSchemaVersion = 2,
@@ -277,9 +311,11 @@ public class EdgeExportTests : IDisposable
             manifestSignature = validSig
         });
         await File.WriteAllTextAsync(manifestPath, tamperedShaJson);
-        var tamperedShaStatus = Assert.IsAssignableFrom<IStatusCodeHttpResult>(
-            await JobEndpoints.GetEdgeExportStatusAsync(job.Id, _repository, _configuration, CancellationToken.None));
-        Assert.Equal(StatusCodes.Status409Conflict, tamperedShaStatus.StatusCode);
+        var tamperedShaResult = await JobEndpoints.GetEdgeExportStatusAsync(job.Id, _repository, _configuration, CancellationToken.None, tamperedShaLogFactory);
+        Assert.Equal(StatusCodes.Status500InternalServerError, Assert.IsAssignableFrom<IStatusCodeHttpResult>(tamperedShaResult).StatusCode);
+        var tamperedShaPayload = JsonSerializer.SerializeToElement(Assert.IsAssignableFrom<IValueHttpResult>(tamperedShaResult).Value);
+        Assert.Equal("Edge Manifest Signature Verification Failed", tamperedShaPayload.GetProperty("title").GetString());
+        Assert.Contains(tamperedShaLogFactory.Entries, e => e.Level == LogLevel.Warning);
 
         // Cross-language canonical HMAC parity vectors (pinned identically in test_onnx_exporter.py)
         var parityKeyBytes = System.Text.Encoding.UTF8.GetBytes("kty-manifest-parity-test-key");
@@ -430,7 +466,8 @@ public class EdgeExportTests : IDisposable
         Assert.Equal("Exported", payload.GetProperty("status").GetString());
         Assert.True(payload.GetProperty("manifest").GetProperty("zeroEgressInvariant").GetBoolean());
 
-        // Negative control: cached manifest with zeroEgressInvariant=false must fail closed
+        // Negative control: cached manifest with zeroEgressInvariant=false MUST return 500 + Warning log
+        var cachedViolatedLogs = new RecordingLoggerFactory();
         await File.WriteAllTextAsync(
             Path.Combine(edgeDir, "edge_model_manifest.json"),
             JsonSerializer.Serialize(new { jobId = job.Id, quantization = "fp32", zeroEgressInvariant = false }));
@@ -439,12 +476,31 @@ public class EdgeExportTests : IDisposable
             _repository,
             noSpawnConfig,
             _telemetry,
-            CancellationToken.None);
+            CancellationToken.None,
+            cachedViolatedLogs);
         var badStatus = Assert.IsAssignableFrom<IStatusCodeHttpResult>(badCacheResult);
-        Assert.Equal(StatusCodes.Status409Conflict, badStatus.StatusCode);
+        Assert.Equal(StatusCodes.Status500InternalServerError, badStatus.StatusCode);
         var badCacheValue = Assert.IsAssignableFrom<IValueHttpResult>(badCacheResult);
         var badCachePayload = JsonSerializer.SerializeToElement(badCacheValue.Value);
-        Assert.Equal("Edge Manifest Re-Export Required", badCachePayload.GetProperty("title").GetString());
+        Assert.Equal("Edge Zero-Egress Invariant Violation", badCachePayload.GetProperty("title").GetString());
         Assert.Contains(job.Id, badCachePayload.GetProperty("detail").GetString(), StringComparison.Ordinal);
+        Assert.Contains(cachedViolatedLogs.Entries, e => e.Level == LogLevel.Warning);
+
+        // Negative control: cached legacy manifest (zeroEgressInvariant=true, no schema v2/signature) returns 409 re-export
+        var cachedLegacyLogs = new RecordingLoggerFactory();
+        await File.WriteAllTextAsync(
+            Path.Combine(edgeDir, "edge_model_manifest.json"),
+            JsonSerializer.Serialize(new { jobId = job.Id, quantization = "fp32", zeroEgressInvariant = true }));
+        var legacyCacheResult = await JobEndpoints.TriggerEdgeExportAsync(
+            job.Id,
+            _repository,
+            noSpawnConfig,
+            _telemetry,
+            CancellationToken.None,
+            cachedLegacyLogs);
+        Assert.Equal(StatusCodes.Status409Conflict, Assert.IsAssignableFrom<IStatusCodeHttpResult>(legacyCacheResult).StatusCode);
+        var legacyCachePayload = JsonSerializer.SerializeToElement(Assert.IsAssignableFrom<IValueHttpResult>(legacyCacheResult).Value);
+        Assert.Equal("Edge Manifest Re-Export Required", legacyCachePayload.GetProperty("title").GetString());
+        Assert.Empty(cachedLegacyLogs.Entries.Where(e => e.Level == LogLevel.Warning));
     }
 }
